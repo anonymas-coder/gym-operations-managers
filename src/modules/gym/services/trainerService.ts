@@ -543,7 +543,6 @@ export function createTrainerService(
           ...insertPayload,
           photo_url: null,
           created_at: pendingMeta.updated_at,
-          updated_at: pendingMeta.updated_at,
           ...pendingMeta,
         };
 
@@ -950,8 +949,6 @@ export function createTrainerService(
                 trainer_id: trainerId,
                 member_id: memberId,
                 assigned_at: pendingMeta.updated_at,
-                assigned_by: null,
-                notes: null,
                 ...pendingMeta,
               });
             }
@@ -1132,7 +1129,6 @@ export function createTrainerService(
           check_out_time: null,
           notes: notes?.trim() || null,
           created_at: nowIso,
-          created_by: null,
           ...pendingMeta,
         };
 
@@ -1395,14 +1391,13 @@ export function createTrainerService(
           payment_method: payload.payment_method,
           notes: payload.notes?.trim() || null,
           created_at: pendingMeta.updated_at,
-          created_by: null,
           ...pendingMeta,
         };
 
         const optimisticExpense: ExpenseRecord = {
           id: expenseId,
           organization_id: organizationId,
-          category: 'trainer_salaries',
+          category: 'salaries',
           title: `Trainer Salary: ${trainerName} (${cleanPeriod})`,
           description: payload.notes?.trim() || null,
           amount: payload.amount,
@@ -1411,8 +1406,6 @@ export function createTrainerService(
           receipt_url: null,
           source_salary_payment_id: salaryId,
           created_at: pendingMeta.updated_at,
-          updated_at: pendingMeta.updated_at,
-          created_by: null,
           ...pendingMeta,
         };
 

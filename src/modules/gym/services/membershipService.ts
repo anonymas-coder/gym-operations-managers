@@ -872,7 +872,6 @@ export function createMembershipService(
           renewed_from_membership_id: null,
           notes: payload.notes?.trim() || null,
           created_at: pendingMeta.updated_at,
-          created_by: null,
           ...pendingMeta,
         };
 
@@ -998,7 +997,6 @@ export function createMembershipService(
           renewed_from_membership_id: previousMembershipId,
           notes: payload.notes?.trim() || null,
           created_at: pendingMeta.updated_at,
-          created_by: null,
           ...pendingMeta,
         };
 
@@ -1276,8 +1274,6 @@ export function createMembershipService(
             days: primaryDays,
             secondary_days: secondaryDays,
           },
-          created_at: existing?.created_at ?? pendingMeta.updated_at,
-          updated_at: pendingMeta.updated_at,
           ...pendingMeta,
         };
 

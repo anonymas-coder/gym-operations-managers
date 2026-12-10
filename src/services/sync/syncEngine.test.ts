@@ -63,8 +63,9 @@ function buildFakeSupabaseClient(options?: {
       const tableRows = store[tableName] ?? [];
       if (mode === 'upsert' && pendingUpsert) {
         const nowIso = new Date().toISOString();
-        const row = {
+        const row: Record<string, unknown> = {
           ...pendingUpsert,
+          id: pendingUpsert.id ? String(pendingUpsert.id) : `gen-${Math.random()}`,
           created_at: pendingUpsert.created_at ?? nowIso,
           updated_at: nowIso,
           version: Number(pendingUpsert.version ?? 1),

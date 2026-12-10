@@ -348,8 +348,6 @@ export function createSettingsService(
           organization_id: organizationId,
           setting_key: SETTING_KEYS.BUSINESS_PROFILE,
           setting_value: cleanBusinessProfile as unknown as Record<string, unknown>,
-          created_at: existingBp?.created_at ?? pendingBpMeta.updated_at,
-          updated_at: pendingBpMeta.updated_at,
           ...pendingBpMeta,
         };
 
@@ -704,8 +702,6 @@ export function createSettingsService(
                 organization_id: organizationId,
                 setting_key: row.setting_key,
                 setting_value: row.setting_value as unknown as Record<string, unknown>,
-                created_at: prev?.created_at ?? nowIso,
-                updated_at: nowIso,
                 ...pendingMeta,
               };
               await db.organization_settings.put(record);

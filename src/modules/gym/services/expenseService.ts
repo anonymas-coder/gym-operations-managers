@@ -183,7 +183,6 @@ export function createExpenseService(
           ...insertData,
           source_salary_payment_id: null,
           created_at: pendingMeta.updated_at,
-          updated_at: pendingMeta.updated_at,
           ...pendingMeta,
         };
 

@@ -267,7 +267,7 @@ async function executeRpcQueueItem(
   if (rpcName === 'check_in_member' || rpcName === 'check_in_trainer') {
     const targetTable: SyncEntityTable =
       rpcName === 'check_in_member' ? 'attendance' : 'trainer_attendance';
-    const extendedArgs = {
+    const extendedArgs: Record<string, unknown> = {
       ...args,
       p_id: item.record_id,
       p_created_by_device: item.created_by_device,
@@ -330,7 +330,7 @@ async function executeRpcQueueItem(
   }
 
   if (rpcName === 'record_trainer_salary_payment') {
-    const extendedArgs = {
+    const extendedArgs: Record<string, unknown> = {
       ...args,
       p_id: item.record_id,
       p_created_by_device: item.created_by_device,

@@ -509,7 +509,6 @@ export function createNotificationService(
                 title: draft.title,
                 message: draft.message,
                 related_member_id: draft.related_member_id,
-                related_payment_id: null,
                 is_read: false,
                 created_at: pendingMeta.updated_at,
                 ...pendingMeta,

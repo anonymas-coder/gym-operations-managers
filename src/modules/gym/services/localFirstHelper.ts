@@ -96,14 +96,14 @@ export async function refreshLocalSyncStats(
   });
 }
 
-const hydrationInFlight = new Map<string, Promise<ServiceResult<void> | null>>();
+const hydrationInFlight = new Map<string, Promise<ServiceResult<never> | null>>();
 
 export async function ensureHydratedTables(
   db: AtlasGymLocalDB,
   client: SupabaseClient | null,
   organizationId: string,
   tables: readonly SyncEntityTable[]
-): Promise<ServiceResult<void> | null> {
+): Promise<ServiceResult<never> | null> {
   if (!client || !isOnlineNow()) {
     return null;
   }
@@ -126,7 +126,7 @@ export async function ensureHydratedTables(
     return existing;
   }
 
-  const promise = (async (): Promise<ServiceResult<void> | null> => {
+  const promise = (async (): Promise<ServiceResult<never> | null> => {
     try {
       const pullRes = await runPullSync(db, client, organizationId, {
         tables: missingTables,

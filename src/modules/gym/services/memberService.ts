@@ -726,7 +726,6 @@ export function createMemberService(
           status: payload.status ?? 'active',
           notes: normalizeNullableText(payload.notes),
           created_at: nowIso,
-          updated_at: nowIso,
           deleted_at: null,
           ...pendingMeta,
         };
