@@ -1,0 +1,6 @@
+{
+  "name": "AtlasGym",
+  "description": "Commercial gym management platform for memberships, billing, attendance, trainers, expenses, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
