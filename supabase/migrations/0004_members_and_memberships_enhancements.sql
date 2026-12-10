@@ -367,8 +367,8 @@ end;
 $$;
 
 -- 7. Update membership_balances view to reflect renewed_from_membership_id cleanly
-drop view if exists public.membership_balances;
-create view public.membership_balances
+drop view if exists public.membership_balances cascade;
+create or replace view public.membership_balances
 with (security_invoker = true) as
 select
   m.id as membership_id,

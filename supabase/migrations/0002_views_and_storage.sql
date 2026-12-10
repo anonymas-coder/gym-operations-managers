@@ -7,6 +7,7 @@
 -- 1. Membership Balance View (Calculates paid_amount & remaining_balance)
 -- security_invoker = true ensures caller's RLS policies govern visibility.
 -- ----------------------------------------------------------------------------
+drop view if exists public.membership_balances cascade;
 create or replace view public.membership_balances
 with (security_invoker = true) as
 select

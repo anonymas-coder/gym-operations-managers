@@ -30,7 +30,7 @@ export function mapGymDatabaseError(
     return {
       code: 'SCHEMA_NOT_DEPLOYED',
       message:
-        'Database tables or functions are not deployed in Supabase yet. Run migrations 0001 through 0007 in your Supabase SQL Editor.',
+        'Database tables or functions are not deployed in Supabase yet. Run supabase/complete_setup.sql (or migrations 0001 through 0010) in your Supabase SQL Editor.',
       details: rawMessage,
     };
   }

@@ -928,96 +928,122 @@ alter table public.notifications enable row level security;
 alter table public.activity_logs enable row level security;
 
 -- profiles
+drop policy if exists "profiles_select_own" on public.profiles;
 create policy "profiles_select_own" on public.profiles
   for select using (id = auth.uid());
+drop policy if exists "profiles_update_own" on public.profiles;
 create policy "profiles_update_own" on public.profiles
   for update using (id = auth.uid()) with check (id = auth.uid());
 
 -- organizations
+drop policy if exists "organizations_select_member" on public.organizations;
 create policy "organizations_select_member" on public.organizations
   for select using (public.is_org_member(id));
+drop policy if exists "organizations_update_owner" on public.organizations;
 create policy "organizations_update_owner" on public.organizations
   for update using (public.is_org_owner(id)) with check (public.is_org_owner(id));
 
 -- organization_memberships
+drop policy if exists "org_memberships_select_member" on public.organization_memberships;
 create policy "org_memberships_select_member" on public.organization_memberships
   for select using (public.is_org_member(organization_id));
+drop policy if exists "org_memberships_manage_owner" on public.organization_memberships;
 create policy "org_memberships_manage_owner" on public.organization_memberships
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- organization_settings
+drop policy if exists "org_settings_owner_all" on public.organization_settings;
 create policy "org_settings_owner_all" on public.organization_settings
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- gym_members
+drop policy if exists "gym_members_owner_all" on public.gym_members;
 create policy "gym_members_owner_all" on public.gym_members
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- membership_plans
+drop policy if exists "membership_plans_owner_all" on public.membership_plans;
 create policy "membership_plans_owner_all" on public.membership_plans
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- memberships
+drop policy if exists "memberships_owner_all" on public.memberships;
 create policy "memberships_owner_all" on public.memberships
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- payments (Select & Insert only; Update/Delete blocked by trigger + no policies)
+drop policy if exists "payments_owner_select" on public.payments;
 create policy "payments_owner_select" on public.payments
   for select using (public.is_org_owner(organization_id));
+drop policy if exists "payments_owner_insert" on public.payments;
 create policy "payments_owner_insert" on public.payments
   for insert with check (public.is_org_owner(organization_id));
 
 -- attendance (Select, Insert, Update checkout; Delete blocked)
+drop policy if exists "attendance_owner_select" on public.attendance;
 create policy "attendance_owner_select" on public.attendance
   for select using (public.is_org_owner(organization_id));
+drop policy if exists "attendance_owner_insert" on public.attendance;
 create policy "attendance_owner_insert" on public.attendance
   for insert with check (public.is_org_owner(organization_id));
+drop policy if exists "attendance_owner_update" on public.attendance;
 create policy "attendance_owner_update" on public.attendance
   for update using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- trainers
+drop policy if exists "trainers_owner_all" on public.trainers;
 create policy "trainers_owner_all" on public.trainers
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- trainer_member_assignments
+drop policy if exists "trainer_assignments_owner_all" on public.trainer_member_assignments;
 create policy "trainer_assignments_owner_all" on public.trainer_member_assignments
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- trainer_attendance (Select, Insert, Update checkout; Delete blocked)
+drop policy if exists "trainer_attendance_owner_select" on public.trainer_attendance;
 create policy "trainer_attendance_owner_select" on public.trainer_attendance
   for select using (public.is_org_owner(organization_id));
+drop policy if exists "trainer_attendance_owner_insert" on public.trainer_attendance;
 create policy "trainer_attendance_owner_insert" on public.trainer_attendance
   for insert with check (public.is_org_owner(organization_id));
+drop policy if exists "trainer_attendance_owner_update" on public.trainer_attendance;
 create policy "trainer_attendance_owner_update" on public.trainer_attendance
   for update using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- trainer_salary_payments (Select & Insert only; Update/Delete blocked)
+drop policy if exists "trainer_salary_payments_owner_select" on public.trainer_salary_payments;
 create policy "trainer_salary_payments_owner_select" on public.trainer_salary_payments
   for select using (public.is_org_owner(organization_id));
+drop policy if exists "trainer_salary_payments_owner_insert" on public.trainer_salary_payments;
 create policy "trainer_salary_payments_owner_insert" on public.trainer_salary_payments
   for insert with check (public.is_org_owner(organization_id));
 
 -- expenses
+drop policy if exists "expenses_owner_all" on public.expenses;
 create policy "expenses_owner_all" on public.expenses
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- notifications
+drop policy if exists "notifications_owner_all" on public.notifications;
 create policy "notifications_owner_all" on public.notifications
   for all using (public.is_org_owner(organization_id))
   with check (public.is_org_owner(organization_id));
 
 -- activity_logs (Select & Insert only; Update/Delete blocked)
+drop policy if exists "activity_logs_owner_select" on public.activity_logs;
 create policy "activity_logs_owner_select" on public.activity_logs
   for select using (public.is_org_owner(organization_id));
+drop policy if exists "activity_logs_owner_insert" on public.activity_logs;
 create policy "activity_logs_owner_insert" on public.activity_logs
   for insert with check (public.is_org_owner(organization_id));

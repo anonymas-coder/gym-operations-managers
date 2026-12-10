@@ -103,47 +103,19 @@ export function GymWorkspace({
               2. PostgreSQL Schema & RLS Migrations
             </div>
             <p className="mt-1 text-xs leading-relaxed">
-              Apply{' '}
+              Apply all migrations at once using{' '}
+              <code className="font-mono-data font-semibold text-emerald-700 dark:text-emerald-400">
+                supabase/complete_setup.sql
+              </code>{' '}
+              (or run{' '}
               <code className="font-mono-data">
-                supabase/migrations/0001_initial_foundation.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0002_views_and_storage.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0003_auth_registration_hardening.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0004_members_and_memberships_enhancements.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0005_payments_and_receipts.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0006_attendance_enhancements.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0007_trainer_enhancements.sql
-              </code>
-              , and{' '}
-              <code className="font-mono-data">
-                0008_audit_security_and_consistency_fixes.sql
-              </code>
-              ,{' '}
-              <code className="font-mono-data">
-                0009_rls_and_financial_security_finalization.sql
-              </code>
-              , and{' '}
+                0001_initial_foundation.sql
+              </code>{' '}
+              through{' '}
               <code className="font-mono-data">
                 0010_local_first_realtime_sync.sql
               </code>{' '}
-              to provision all 16 organization-scoped tables, version tracking, idempotent RPCs, Realtime publication channels, member codes, renewal links, receipt numbers, attendance tracking, duplicate session guards, trainer roster, synchronized salary payroll, hardened RLS/immutability policies, and Storage buckets.
+              in order) in your Supabase SQL Editor to provision all 16 organization-scoped tables, version tracking, idempotent RPCs, Realtime publication channels, member codes, renewal links, receipt numbers, attendance tracking, duplicate session guards, trainer roster, synchronized salary payroll, hardened RLS/immutability policies, and Storage buckets.
             </p>
           </div>
           <div>
