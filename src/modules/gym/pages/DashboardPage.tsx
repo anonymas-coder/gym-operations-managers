@@ -27,6 +27,7 @@ import {
   StatCard,
   type DataTableColumn,
 } from '../../../components/ui';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import {
   dashboardService,
   type GymDashboardData,
@@ -54,30 +55,69 @@ export function DashboardPage({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    if (!orgId) return;
-    setIsLoading(true);
-    setError(null);
+  const liveSignal = useLocalTableSignal(
+    [
+      'gym_members',
+      'memberships',
+      'payments',
+      'attendance',
+      'expenses',
+      'membership_plans',
+      'organization_settings',
+    ],
+    orgId
+  );
 
-    const res = await dashboardService.getDashboardData(orgId);
-    if (res.ok && res.data) {
-      setData(res.data);
-    } else {
-      setError(res.error?.message || 'Failed to load dashboard metrics.');
-    }
-    setIsLoading(false);
-  }, [orgId]);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!orgId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+
+      const res = await dashboardService.getDashboardData(orgId);
+      if (res.ok && res.data) {
+        setData(res.data);
+      } else {
+        setError(res.error?.message || 'Failed to load dashboard metrics.');
+      }
+      if (!silent) {
+        setIsLoading(false);
+      }
+    },
+    [orgId]
+  );
 
   useEffect(() => {
-    loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   const metrics = data?.metrics;
 
   const paymentColumns: DataTableColumn<DashboardRecentPayment>[] = [
     { key: 'memberName', header: 'Member', render: (r) => r.memberName },
     { key: 'paymentDate', header: 'Date', render: (r) => r.paymentDate },
-    { key: 'paymentMethod', header: 'Method', render: (r) => <span className="uppercase text-xs font-medium">{r.paymentMethod}</span> },
+    {
+      key: 'paymentMethod',
+      header: 'Method',
+      render: (r) => (
+        <div className="flex items-center gap-2">
+          <span className="uppercase text-xs font-medium">{r.paymentMethod}</span>
+          {r.localSyncStatus && r.localSyncStatus !== 'synced' ? (
+            <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+              Pending Sync
+            </span>
+          ) : null}
+        </div>
+      ),
+    },
     {
       key: 'amount',
       header: 'Amount',

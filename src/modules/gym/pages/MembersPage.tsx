@@ -34,6 +34,7 @@ import { formatCurrencyAmount, formatIsoDate } from '../../../core/utils/formatt
 import { MemberFormDialog } from '../components/MemberFormDialog';
 import { MemberProfileModal } from '../components/MemberProfileModal';
 import { MembershipFormDialog } from '../components/MembershipFormDialog';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import {
   memberService,
   type MemberListItem,
@@ -93,36 +94,54 @@ export function MembersPage() {
     renewingMembership: null,
   });
 
-  const loadData = useCallback(async () => {
-    if (!organizationId) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    ['gym_members', 'memberships', 'payments', 'membership_plans'],
+    organizationId
+  );
 
-    setIsLoading(true);
-    setLoadError(null);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!organizationId) {
+        setIsLoading(false);
+        return;
+      }
 
-    const [membersRes, plansRes] = await Promise.all([
-      memberService.listMembers(organizationId),
-      membershipService.listPlans(organizationId),
-    ]);
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setLoadError(null);
 
-    setIsLoading(false);
+      const [membersRes, plansRes] = await Promise.all([
+        memberService.listMembers(organizationId),
+        membershipService.listPlans(organizationId),
+      ]);
 
-    if (!membersRes.ok || !membersRes.data) {
-      setLoadError(membersRes.error?.message || 'Unable to load members.');
-      return;
-    }
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setMembers(membersRes.data);
-    if (plansRes.ok && plansRes.data) {
-      setPlans(plansRes.data);
-    }
-  }, [organizationId]);
+      if (!membersRes.ok || !membersRes.data) {
+        setLoadError(membersRes.error?.message || 'Unable to load members.');
+        return;
+      }
+
+      setMembers(membersRes.data);
+      if (plansRes.ok && plansRes.data) {
+        setPlans(plansRes.data);
+      }
+    },
+    [organizationId]
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   const filteredMembers = useMemo(() => {
     if (statusFilter === 'all') return members;
@@ -460,7 +479,7 @@ export function MembersPage() {
           onRowClick={(r) => setViewingMemberId(r.member.id)}
           isLoading={isLoading}
           error={loadError}
-          onRetry={loadData}
+          onRetry={() => void loadData(false)}
           searchValue={searchQuery}
           onSearchChange={setSearchQuery}
           searchPlaceholder="Search by name, ID, phone, or email..."

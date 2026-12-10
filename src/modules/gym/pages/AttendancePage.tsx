@@ -33,6 +33,7 @@ import type {
 import { formatIsoDate } from '../../../core/utils/formatters';
 import { CheckInDialog } from '../components/CheckInDialog';
 import { MembershipFormDialog } from '../components/MembershipFormDialog';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import { memberService } from '../services/memberService';
 import { membershipService } from '../services/membershipService';
 import {
@@ -102,40 +103,58 @@ export function AttendancePage() {
     previousMembership: null,
   });
 
-  const loadData = useCallback(async () => {
-    if (!organizationId) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    ['attendance', 'gym_members', 'membership_plans', 'memberships'],
+    organizationId
+  );
 
-    setIsLoading(true);
-    setLoadError(null);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!organizationId) {
+        setIsLoading(false);
+        return;
+      }
 
-    const [attendanceRes, membersRes, plansRes] = await Promise.all([
-      attendanceService.listAttendance(organizationId),
-      memberService.listMembers(organizationId),
-      membershipService.listPlans(organizationId),
-    ]);
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setLoadError(null);
 
-    setIsLoading(false);
+      const [attendanceRes, membersRes, plansRes] = await Promise.all([
+        attendanceService.listAttendance(organizationId),
+        memberService.listMembers(organizationId),
+        membershipService.listPlans(organizationId),
+      ]);
 
-    if (!attendanceRes.ok || !attendanceRes.data) {
-      setLoadError(attendanceRes.error?.message || 'Unable to load attendance records.');
-      return;
-    }
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setRecords(attendanceRes.data);
-    if (membersRes.ok && membersRes.data) {
-      setMembers(membersRes.data.map((m) => m.member));
-    }
-    if (plansRes.ok && plansRes.data) {
-      setPlans(plansRes.data);
-    }
-  }, [organizationId]);
+      if (!attendanceRes.ok || !attendanceRes.data) {
+        setLoadError(attendanceRes.error?.message || 'Unable to load attendance records.');
+        return;
+      }
+
+      setRecords(attendanceRes.data);
+      if (membersRes.ok && membersRes.data) {
+        setMembers(membersRes.data.map((m) => m.member));
+      }
+      if (plansRes.ok && plansRes.data) {
+        setPlans(plansRes.data);
+      }
+    },
+    [organizationId]
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   const todayIso = getTodayIsoDate();
 
@@ -874,7 +893,7 @@ export function AttendancePage() {
             getRowKey={(r) => r.id}
             isLoading={isLoading}
             error={loadError}
-            onRetry={loadData}
+            onRetry={() => void loadData(false)}
             searchPlaceholder="Search today's visits by member name, ID, or phone..."
             searchFilter={(r, q) =>
               r.memberName.toLowerCase().includes(q) ||

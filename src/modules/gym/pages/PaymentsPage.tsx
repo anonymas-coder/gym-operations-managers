@@ -28,6 +28,7 @@ import type { GymMemberRecord, PaymentState, PaymentStatus } from '../../../core
 import { formatCurrencyAmount, formatIsoDate } from '../../../core/utils/formatters';
 import { PaymentFormDialog } from '../components/PaymentFormDialog';
 import { PaymentReceiptModal } from '../components/PaymentReceiptModal';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import { memberService } from '../services/memberService';
 import {
   paymentService,
@@ -40,6 +41,7 @@ import {
   computeFinancialSummary,
   formatPaymentMethodLabel,
   formatPaymentStatusLabel,
+  isPaymentConfirmedSynced,
 } from '../utils/paymentCalculations';
 
 function getPaymentStatusBadge(status: PaymentStatus): {
@@ -116,42 +118,60 @@ export function PaymentsPage() {
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
-  const loadData = useCallback(async () => {
-    if (!organizationId) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    ['payments', 'memberships', 'gym_members'],
+    organizationId
+  );
 
-    setIsLoading(true);
-    setLoadError(null);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!organizationId) {
+        setIsLoading(false);
+        return;
+      }
 
-    const [paymentsRes, balancesRes, membersRes] = await Promise.all([
-      paymentService.listPayments(organizationId),
-      paymentService.listMembershipBalances(organizationId),
-      memberService.listMembers(organizationId),
-    ]);
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setLoadError(null);
 
-    setIsLoading(false);
+      const [paymentsRes, balancesRes, membersRes] = await Promise.all([
+        paymentService.listPayments(organizationId),
+        paymentService.listMembershipBalances(organizationId),
+        memberService.listMembers(organizationId),
+      ]);
 
-    if (!paymentsRes.ok || !paymentsRes.data) {
-      setLoadError(paymentsRes.error?.message || 'Unable to load payment records.');
-      return;
-    }
-    if (!balancesRes.ok || !balancesRes.data) {
-      setLoadError(balancesRes.error?.message || 'Unable to load membership balances.');
-      return;
-    }
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setPayments(paymentsRes.data);
-    setBalances(balancesRes.data);
-    if (membersRes.ok && membersRes.data) {
-      setMembers(membersRes.data.map((m) => m.member));
-    }
-  }, [organizationId]);
+      if (!paymentsRes.ok || !paymentsRes.data) {
+        setLoadError(paymentsRes.error?.message || 'Unable to load payment records.');
+        return;
+      }
+      if (!balancesRes.ok || !balancesRes.data) {
+        setLoadError(balancesRes.error?.message || 'Unable to load membership balances.');
+        return;
+      }
+
+      setPayments(paymentsRes.data);
+      setBalances(balancesRes.data);
+      if (membersRes.ok && membersRes.data) {
+        setMembers(membersRes.data.map((m) => m.member));
+      }
+    },
+    [organizationId]
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   const effectiveDates = useMemo(() => {
     const today = getTodayIsoDate();
@@ -210,6 +230,22 @@ export function PaymentsPage() {
       return true;
     });
   }, [balances, balanceFilter]);
+
+  const unconfirmedPaymentsStats = useMemo(() => {
+    let count = 0;
+    let amount = 0;
+    for (const p of payments) {
+      if (
+        p.payment_status === 'completed' &&
+        !p.voided_at &&
+        !isPaymentConfirmedSynced(p)
+      ) {
+        count += 1;
+        amount += Number(p.amount || 0);
+      }
+    }
+    return { count, amount };
+  }, [payments]);
 
   const handleExportCsv = () => {
     const csv = buildPaymentsCsv(
@@ -369,7 +405,21 @@ export function PaymentsPage() {
         sortValue: (p) => p.payment_status,
         render: (p) => {
           const badge = getPaymentStatusBadge(p.payment_status);
-          return <StatusText label={badge.label} tone={badge.tone} />;
+          const syncState = p.local_sync_status;
+          return (
+            <div className="space-y-0.5">
+              <StatusText label={badge.label} tone={badge.tone} />
+              {syncState && syncState !== 'synced' ? (
+                <span className="block text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                  {syncState === 'failed'
+                    ? 'Sync Failed'
+                    : syncState === 'conflict'
+                      ? 'Sync Conflict'
+                      : 'Pending Sync'}
+                </span>
+              ) : null}
+            </div>
+          );
         },
       },
       {
@@ -458,9 +508,16 @@ export function PaymentsPage() {
         sortable: true,
         sortValue: (b) => b.paid_amount,
         render: (b) => (
-          <span className="text-emerald-700 dark:text-emerald-400">
-            {formatCurrencyAmount(b.paid_amount, currency)}
-          </span>
+          <div>
+            <span className="text-emerald-700 dark:text-emerald-400">
+              {formatCurrencyAmount(b.paid_amount, currency)}
+            </span>
+            {b.pending_local_amount && b.pending_local_amount > 0 ? (
+              <span className="block text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                Pending Sync: {formatCurrencyAmount(b.pending_local_amount, currency)}
+              </span>
+            ) : null}
+          </div>
         ),
       },
       {
@@ -637,6 +694,21 @@ export function PaymentsPage() {
         </div>
       ) : null}
 
+      {unconfirmedPaymentsStats.count > 0 ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <span>
+            {unconfirmedPaymentsStats.count} local payment(s) totaling{' '}
+            <strong className="font-mono-data tabular-nums">
+              {formatCurrencyAmount(unconfirmedPaymentsStats.amount, currency)}
+            </strong>{' '}
+            marked <strong>Pending Sync</strong>. Queued local payments are excluded from confirmed revenue totals until verified by Supabase.
+          </span>
+        </div>
+      ) : null}
+
       <div
         className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800"
         role="tablist"
@@ -678,7 +750,7 @@ export function PaymentsPage() {
             getRowKey={(p) => p.id}
             isLoading={isLoading}
             error={loadError}
-            onRetry={loadData}
+            onRetry={() => void loadData(false)}
             searchValue={searchQuery}
             onSearchChange={setSearchQuery}
             searchPlaceholder="Search by receipt #, ref #, member, or plan..."

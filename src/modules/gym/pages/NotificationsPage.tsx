@@ -12,6 +12,7 @@ import {
   type SemanticTone,
 } from '../../../components/ui';
 import type { NotificationType } from '../../../core/types/database';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import { notificationService, type NotificationItem } from '../services/notificationService';
 
 function getNotificationTypeBadge(type: NotificationType): { label: string; tone: SemanticTone } {
@@ -42,27 +43,42 @@ export function NotificationsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
-  const loadNotifications = useCallback(async () => {
-    if (!orgId) return;
-    setIsLoading(true);
-    setError(null);
+  const liveSignal = useLocalTableSignal(['notifications', 'gym_members'], orgId);
 
-    const res = await notificationService.listNotifications(orgId, {
-      unreadOnly: segment === 'unread',
-      type: segment === 'alerts' ? 'membership_expiry' : typeFilter,
-    });
+  const loadNotifications = useCallback(
+    async (silent = false) => {
+      if (!orgId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
 
-    if (res.ok && res.data) {
-      setNotifications(res.data);
-    } else {
-      setError(res.error?.message || 'Failed to fetch notifications.');
-    }
-    setIsLoading(false);
-  }, [orgId, segment, typeFilter]);
+      const res = await notificationService.listNotifications(orgId, {
+        unreadOnly: segment === 'unread',
+        type: segment === 'alerts' ? 'membership_expiry' : typeFilter,
+      });
+
+      if (res.ok && res.data) {
+        setNotifications(res.data);
+      } else {
+        setError(res.error?.message || 'Failed to fetch notifications.');
+      }
+      if (!silent) {
+        setIsLoading(false);
+      }
+    },
+    [orgId, segment, typeFilter]
+  );
 
   useEffect(() => {
-    loadNotifications();
+    void loadNotifications(false);
   }, [loadNotifications]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadNotifications(true);
+    }
+  }, [liveSignal, loadNotifications]);
 
   const handleMarkAsRead = useCallback(
     async (id: string) => {

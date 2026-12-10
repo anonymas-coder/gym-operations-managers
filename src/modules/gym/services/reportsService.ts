@@ -10,6 +10,7 @@ import type {
 } from '../../../core/types/database';
 import type { ServiceResult } from '../../../core/types/platform';
 import { validateUuid } from '../../../core/validation/validators';
+import { createGymLocalRepository } from '../../../database/repositories/gymRepositories';
 import {
   addDaysToIsoDate,
   categorizeExpiryAlerts,
@@ -18,8 +19,16 @@ import {
   diffDaysBetweenIsoDates,
   getTodayIsoDate,
 } from '../utils/membershipCalculations';
-import { extractLocalIsoDate } from '../utils/paymentCalculations';
+import {
+  extractLocalIsoDate,
+  isPaymentConfirmedSynced,
+} from '../utils/paymentCalculations';
 import { mapGymDatabaseError } from './errorMapper';
+import {
+  ensureHydratedTables,
+  resolveLocalContext,
+  type LocalServiceOptions,
+} from './localFirstHelper';
 
 export type ReportDateRange = '7d' | '30d' | '90d' | 'ytd' | 'all';
 
@@ -113,7 +122,6 @@ function resolveDateRangeWindow(
     };
   }
 
-  // 'all'
   const validDates = allDatesIso.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
   const earliest = validDates[0] ?? todayIso;
   const span = Math.max(1, diffDaysBetweenIsoDates(earliest, todayIso) + 1);
@@ -168,7 +176,11 @@ export function computeComprehensiveReportFromRows(input: {
   let rangeExp = 0;
 
   for (const p of input.payments) {
-    if (p.payment_status === 'completed' && !p.voided_at) {
+    if (
+      p.payment_status === 'completed' &&
+      !p.voided_at &&
+      isPaymentConfirmedSynced(p)
+    ) {
       const pDate = extractLocalIsoDate(p.payment_date);
       const amt = Number(p.amount || 0);
       if (pDate === todayIso) dailyRev += amt;
@@ -201,7 +213,6 @@ export function computeComprehensiveReportFromRows(input: {
     rangeNetProfit: Number(rangeNetProfit.toFixed(2)),
   };
 
-  // Membership Metrics (using live computed statuses and excluding deleted members)
   const balancesByMember = new Map<string, MembershipBalanceRecord[]>();
   for (const b of validBalances) {
     const list = balancesByMember.get(b.member_id) ?? [];
@@ -273,7 +284,6 @@ export function computeComprehensiveReportFromRows(input: {
     planPopularity,
   };
 
-  // Attendance Reports filtered by dateRange
   const todaysAttendanceCount = input.attendance.filter(
     (a) => extractLocalIsoDate(a.attendance_date || a.check_in_time) === todayIso
   ).length;
@@ -301,8 +311,12 @@ export function computeComprehensiveReportFromRows(input: {
     .sort((a, b) => b.visitCount - a.visitCount)
     .slice(0, 10);
 
-  // Absent members: active members with no attendance in 7+ days (using timezone-safe date diffs)
-  const absentMembers: Array<{ memberId: string; fullName: string; phone: string; daysAbsent: number }> = [];
+  const absentMembers: Array<{
+    memberId: string;
+    fullName: string;
+    phone: string;
+    daysAbsent: number;
+  }> = [];
   for (const mem of activeMemberList) {
     const memAtts = input.attendance.filter((a) => a.member_id === mem.id);
     if (memAtts.length === 0) {
@@ -339,12 +353,13 @@ export function computeComprehensiveReportFromRows(input: {
     todaysAttendance: todaysAttendanceCount,
     monthlyAttendance: monthlyAttendanceCount,
     rangeAttendance: rangeAttendanceRecords.length,
-    averageDailyCheckIns: Number((rangeAttendanceRecords.length / Math.max(1, window.dayCount)).toFixed(1)),
+    averageDailyCheckIns: Number(
+      (rangeAttendanceRecords.length / Math.max(1, window.dayCount)).toFixed(1)
+    ),
     frequentAttendees,
     absentMembers: absentMembers.slice(0, 10),
   };
 
-  // Statement rows scoped by selected range
   const monthKeys: string[] = [];
   for (let i = window.statementMonths - 1; i >= 0; i--) {
     const d = new Date(refDate.getFullYear(), refDate.getMonth() - i, 1);
@@ -360,6 +375,7 @@ export function computeComprehensiveReportFromRows(input: {
         (p) =>
           p.payment_status === 'completed' &&
           !p.voided_at &&
+          isPaymentConfirmedSynced(p) &&
           extractLocalIsoDate(p.payment_date).startsWith(k) &&
           inRange(extractLocalIsoDate(p.payment_date))
       )
@@ -397,7 +413,8 @@ export function computeComprehensiveReportFromRows(input: {
 }
 
 export function createReportsService(
-  resolveClient: () => SupabaseClient | null = getSupabaseClient
+  resolveClient: () => SupabaseClient | null = getSupabaseClient,
+  serviceOptions?: LocalServiceOptions
 ) {
   function requireClient(
     organizationId: string
@@ -405,7 +422,10 @@ export function createReportsService(
     const orgCheck = validateUuid(organizationId);
     if (!orgCheck.valid) {
       return {
-        error: errorResult('INVALID_ORGANIZATION', orgCheck.error || 'Invalid organization ID.'),
+        error: errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        ),
       };
     }
     const client = resolveClient();
@@ -425,27 +445,93 @@ export function createReportsService(
       organizationId: string,
       dateRange: ReportDateRange = '30d'
     ): Promise<ServiceResult<ComprehensiveReportData>> {
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
+
+      const { db, client } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const hydrateErr = await ensureHydratedTables(db, client, organizationId, [
+          'gym_members',
+          'memberships',
+          'payments',
+          'attendance',
+          'expenses',
+        ]);
+        if (hydrateErr) return hydrateErr;
+
+        const repo = createGymLocalRepository(db);
+        const [members, balances, payments, attendance, expenses] = await Promise.all([
+          repo.listMembers(organizationId),
+          repo.listMembershipBalances(organizationId),
+          repo.listPayments(organizationId),
+          repo.listAttendance(organizationId),
+          repo.listExpenses(organizationId),
+        ]);
+
+        const memberLookup = new Map<string, GymMemberRecord>();
+        for (const m of members) {
+          memberLookup.set(m.id, m);
+        }
+
+        const joinedPayments: PaymentWithMemberJoin[] = payments.map((p) => ({
+          ...p,
+          gym_members: memberLookup.get(p.member_id)
+            ? { full_name: memberLookup.get(p.member_id)!.full_name }
+            : null,
+        }));
+
+        const joinedAttendance: AttendanceWithMemberJoin[] = attendance.map((a) => ({
+          ...a,
+          gym_members: memberLookup.get(a.member_id)
+            ? {
+                full_name: memberLookup.get(a.member_id)!.full_name,
+                member_code: memberLookup.get(a.member_id)!.member_code,
+              }
+            : null,
+        }));
+
+        const data = computeComprehensiveReportFromRows({
+          members,
+          balances,
+          payments: joinedPayments,
+          attendance: joinedAttendance,
+          expenses,
+          dateRange,
+        });
+
+        return okResult(data);
+      }
+
       const resolved = requireClient(organizationId);
       if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const directClient = resolved.client;
 
       const [membersRes, balancesRes, paymentsRes, attendanceRes, expensesRes] =
         await Promise.all([
-          client
+          directClient
             .from('gym_members')
             .select('*')
             .eq('organization_id', organizationId)
             .is('deleted_at', null),
-          client.from('membership_balances').select('*').eq('organization_id', organizationId),
-          client
+          directClient
+            .from('membership_balances')
+            .select('*')
+            .eq('organization_id', organizationId),
+          directClient
             .from('payments')
             .select('*, gym_members(full_name)')
             .eq('organization_id', organizationId),
-          client
+          directClient
             .from('attendance')
             .select('*, gym_members(full_name, member_code)')
             .eq('organization_id', organizationId),
-          client.from('expenses').select('*').eq('organization_id', organizationId),
+          directClient.from('expenses').select('*').eq('organization_id', organizationId),
         ]);
 
       const queryError =
@@ -456,7 +542,10 @@ export function createReportsService(
         expensesRes.error;
 
       if (queryError) {
-        const mapped = mapGymDatabaseError(queryError, 'Failed to generate comprehensive reports.');
+        const mapped = mapGymDatabaseError(
+          queryError,
+          'Failed to generate comprehensive reports.'
+        );
         return errorResult(mapped.code, mapped.message, mapped.details);
       }
 

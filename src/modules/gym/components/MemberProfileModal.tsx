@@ -22,6 +22,7 @@ import {
 } from '../../../components/ui';
 import type { MembershipRecord, MembershipStatus } from '../../../core/types/database';
 import { formatCurrencyAmount, formatIsoDate } from '../../../core/utils/formatters';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import {
   memberService,
   type MemberProfileDetails,
@@ -81,28 +82,46 @@ export function MemberProfileModal({
   >('overview');
   const [receiptPaymentId, setReceiptPaymentId] = useState<string | null>(null);
 
-  const loadProfile = useCallback(async () => {
-    if (!isOpen || !memberId || !organizationId) return;
-    setIsLoading(true);
-    setError(null);
-    const result = await memberService.getMemberProfile(organizationId, memberId);
-    setIsLoading(false);
+  const liveSignal = useLocalTableSignal(
+    ['gym_members', 'memberships', 'payments', 'attendance', 'trainer_member_assignments'],
+    isOpen ? organizationId : null
+  );
 
-    if (!result.ok || !result.data) {
-      setError(result.error?.message || 'Unable to load member profile.');
-      setProfile(null);
-      return;
-    }
+  const loadProfile = useCallback(
+    async (silent = false) => {
+      if (!isOpen || !memberId || !organizationId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+      const result = await memberService.getMemberProfile(organizationId, memberId);
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setProfile(result.data);
-  }, [isOpen, memberId, organizationId]);
+      if (!result.ok || !result.data) {
+        setError(result.error?.message || 'Unable to load member profile.');
+        setProfile(null);
+        return;
+      }
+
+      setProfile(result.data);
+    },
+    [isOpen, memberId, organizationId]
+  );
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab('overview');
-      void loadProfile();
+      void loadProfile(false);
     }
   }, [isOpen, loadProfile]);
+
+  useEffect(() => {
+    if (isOpen && liveSignal > 0) {
+      void loadProfile(true);
+    }
+  }, [isOpen, liveSignal, loadProfile]);
 
   const currentStatus = profile
     ? getMembershipStatusPresentation(profile.currentMembershipStatus)
@@ -154,7 +173,7 @@ export function MemberProfileModal({
       {isLoading ? (
         <LoadingState rows={5} />
       ) : error ? (
-        <ErrorState message={error} onRetry={loadProfile} />
+        <ErrorState message={error} onRetry={() => void loadProfile(false)} />
       ) : profile ? (
         <div className="space-y-5">
           {/* Header Identity Card */}
@@ -523,6 +542,12 @@ export function MemberProfileModal({
                                   : 'warning'
                             }
                           />
+                          {payment.local_sync_status &&
+                          payment.local_sync_status !== 'synced' ? (
+                            <span className="block text-[11px] font-semibold text-amber-700 dark:text-amber-400 mt-0.5">
+                              Pending Sync
+                            </span>
+                          ) : null}
                         </td>
                         <td className="px-4 py-3 text-right">
                           <button

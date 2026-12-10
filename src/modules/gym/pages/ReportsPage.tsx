@@ -25,6 +25,7 @@ import {
   StatCard,
   type DataTableColumn,
 } from '../../../components/ui';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import {
   reportsService,
   type ComprehensiveReportData,
@@ -41,23 +42,41 @@ export function ReportsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadReports = useCallback(async () => {
-    if (!orgId) return;
-    setIsLoading(true);
-    setError(null);
+  const liveSignal = useLocalTableSignal(
+    ['payments', 'expenses', 'memberships', 'gym_members', 'attendance'],
+    orgId
+  );
 
-    const res = await reportsService.getComprehensiveReports(orgId, dateRange);
-    if (res.ok && res.data) {
-      setReportData(res.data);
-    } else {
-      setError(res.error?.message || 'Failed to generate comprehensive reports.');
-    }
-    setIsLoading(false);
-  }, [orgId, dateRange]);
+  const loadReports = useCallback(
+    async (silent = false) => {
+      if (!orgId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+
+      const res = await reportsService.getComprehensiveReports(orgId, dateRange);
+      if (res.ok && res.data) {
+        setReportData(res.data);
+      } else {
+        setError(res.error?.message || 'Failed to generate comprehensive reports.');
+      }
+      if (!silent) {
+        setIsLoading(false);
+      }
+    },
+    [orgId, dateRange]
+  );
 
   useEffect(() => {
-    loadReports();
+    void loadReports(false);
   }, [loadReports]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadReports(true);
+    }
+  }, [liveSignal, loadReports]);
 
   const financial = reportData?.financial;
   const membership = reportData?.membership;

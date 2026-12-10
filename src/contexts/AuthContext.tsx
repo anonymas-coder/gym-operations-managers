@@ -15,6 +15,8 @@ import {
 } from '../core/config/env';
 import { verifySupabaseConnection } from '../lib/supabaseClient';
 import { authService } from '../services/authService';
+import { realtimeService } from '../services/realtime/subscriptionManager';
+import { syncEngine } from '../services/sync/syncEngine';
 import { organizationService } from '../core/services/organizationService';
 import { slugifyName } from '../core/utils/formatters';
 import type {
@@ -258,6 +260,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    syncEngine.stop();
+    await realtimeService.stop();
     await authService.signOut();
     setSession(null);
     setMemberships([]);
@@ -289,6 +293,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       activeMembership.role === 'owner' &&
       activeMembership.organization
   );
+
+  const activeOrgIdForSync = activeMembership?.organization_id ?? null;
+
+  useEffect(() => {
+    if (isAuthorizedOwner && activeOrgIdForSync) {
+      void syncEngine.start(activeOrgIdForSync);
+      void realtimeService.start(activeOrgIdForSync);
+    } else {
+      syncEngine.stop();
+      void realtimeService.stop();
+    }
+
+    return () => {
+      syncEngine.stop();
+      void realtimeService.stop();
+    };
+  }, [isAuthorizedOwner, activeOrgIdForSync]);
 
   const recheckConnection = useCallback(async () => {
     const resolvedEnv = await loadRuntimeSupabaseEnv();

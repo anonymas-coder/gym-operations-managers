@@ -67,6 +67,7 @@ import { TrainerProfileModal } from '../components/TrainerProfileModal';
 import { TrainerSalaryDialog } from '../components/TrainerSalaryDialog';
 import { TrainerCheckInDialog } from '../components/TrainerCheckInDialog';
 import { AssignMembersDialog } from '../components/AssignMembersDialog';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 
 type TrainerTab = 'roster' | 'assignments' | 'attendance' | 'payroll';
 
@@ -113,42 +114,65 @@ export function TrainersPage() {
   const [deactivateStatus, setDeactivateStatus] = useState<TrainerStatus>('inactive');
   const [isDeactivating, setIsDeactivating] = useState(false);
 
-  const loadData = useCallback(async () => {
-    if (!organizationId) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    [
+      'trainers',
+      'trainer_member_assignments',
+      'trainer_attendance',
+      'trainer_salary_payments',
+    ],
+    organizationId
+  );
 
-    try {
-      setIsLoading(true);
-      setError(null);
-
-      const [trainersRes, attRes, salaryRes] = await Promise.all([
-        trainerService.listTrainers(organizationId, {
-          status: statusFilter !== 'all' ? statusFilter : undefined,
-        }),
-        trainerService.listTrainerAttendance(organizationId),
-        trainerService.listSalaryPayments(organizationId),
-      ]);
-
-      if (!trainersRes.ok) {
-        setError(trainersRes.error?.message || 'Failed to load trainer roster.');
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!organizationId) {
+        setIsLoading(false);
         return;
       }
 
-      setTrainers(trainersRes.data || []);
-      setAttendanceLogs(attRes.ok ? attRes.data || [] : []);
-      setSalaryPayments(salaryRes.ok ? salaryRes.data || [] : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'An unexpected error occurred.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [organizationId, statusFilter]);
+      try {
+        if (!silent) {
+          setIsLoading(true);
+        }
+        setError(null);
+
+        const [trainersRes, attRes, salaryRes] = await Promise.all([
+          trainerService.listTrainers(organizationId, {
+            status: statusFilter !== 'all' ? statusFilter : undefined,
+          }),
+          trainerService.listTrainerAttendance(organizationId),
+          trainerService.listSalaryPayments(organizationId),
+        ]);
+
+        if (!trainersRes.ok) {
+          setError(trainersRes.error?.message || 'Failed to load trainer roster.');
+          return;
+        }
+
+        setTrainers(trainersRes.data || []);
+        setAttendanceLogs(attRes.ok ? attRes.data || [] : []);
+        setSalaryPayments(salaryRes.ok ? salaryRes.data || [] : []);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'An unexpected error occurred.');
+      } finally {
+        if (!silent) {
+          setIsLoading(false);
+        }
+      }
+    },
+    [organizationId, statusFilter]
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   // Compute Dashboard Metrics
   const metrics: TrainerDashboardMetrics = useMemo(() => {
@@ -736,7 +760,7 @@ export function TrainersPage() {
               getRowKey={(r) => r.id}
               isLoading={isLoading}
               error={error}
-              onRetry={loadData}
+              onRetry={() => void loadData(false)}
               searchPlaceholder="Search trainers by name, phone, or specialization..."
               searchValue={searchQuery}
               onSearchChange={setSearchQuery}
@@ -759,7 +783,7 @@ export function TrainersPage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={loadData}
+                    onClick={() => void loadData(false)}
                     leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
                   >
                     Refresh
@@ -949,7 +973,7 @@ export function TrainersPage() {
               getRowKey={(r) => r.id}
               isLoading={isLoading}
               error={error}
-              onRetry={loadData}
+              onRetry={() => void loadData(false)}
               searchPlaceholder="Search attendance logs..."
               toolbarSlot={
                 <Button
@@ -1031,12 +1055,17 @@ export function TrainersPage() {
                 {
                   key: 'financialSync',
                   header: 'Expense Integration',
-                  render: () => (
-                    <div className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle className="h-3.5 w-3.5" />
-                      <span>Synced to Expenses</span>
-                    </div>
-                  ),
+                  render: (r) =>
+                    r.local_sync_status && r.local_sync_status !== 'synced' ? (
+                      <div className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                        Pending Sync
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle className="h-3.5 w-3.5" />
+                        <span>Synced to Expenses</span>
+                      </div>
+                    ),
                 },
                 {
                   key: 'notes',
@@ -1051,7 +1080,7 @@ export function TrainersPage() {
               getRowKey={(r) => r.id}
               isLoading={isLoading}
               error={error}
-              onRetry={loadData}
+              onRetry={() => void loadData(false)}
               searchPlaceholder="Search salary disbursements..."
               toolbarSlot={
                 <div className="flex gap-2">

@@ -19,7 +19,9 @@ import type {
 } from '../../../core/types/database';
 import type { ServiceResult } from '../../../core/types/platform';
 import { validateEmail, validateUuid } from '../../../core/validation/validators';
+import { createGymLocalRepository } from '../../../database/repositories/gymRepositories';
 import { mapAuthErrorMessage } from '../../../services/authService';
+import { enqueueMutation } from '../../../services/sync/syncQueue';
 import {
   buildAttendanceCsv,
   calculateSessionMinutes,
@@ -55,6 +57,15 @@ import {
   type PasswordChangePayload,
 } from '../utils/settingsCalculations';
 import { mapGymDatabaseError } from './errorMapper';
+import {
+  ensureHydratedTables,
+  generateClientUuid,
+  isOnlineNow,
+  pushAndInspectMutationOutcome,
+  resolveLocalContext,
+  stampLocalPendingFields,
+  type LocalServiceOptions,
+} from './localFirstHelper';
 import { createReportsService } from './reportsService';
 
 export type ExportDatasetType =
@@ -79,7 +90,7 @@ export interface CsvExportResult {
   rowCount: number;
 }
 
-async function appendActivityLog(
+async function appendActivityLogDirect(
   client: SupabaseClient,
   entry: {
     organizationId: string;
@@ -103,7 +114,8 @@ async function appendActivityLog(
 }
 
 export function createSettingsService(
-  resolveClient: () => SupabaseClient | null = getSupabaseClient
+  resolveClient: () => SupabaseClient | null = getSupabaseClient,
+  serviceOptions?: LocalServiceOptions
 ) {
   function requireClient(
     organizationId: string
@@ -136,26 +148,67 @@ export function createSettingsService(
       organizationId: string,
       userId?: string | null
     ): Promise<ServiceResult<SettingsWorkspaceData>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
+      const { db, client } = resolveLocalContext(resolveClient, serviceOptions);
       const hasValidUserId = Boolean(userId && validateUuid(userId).valid);
 
+      if (db) {
+        const hydrateErr = await ensureHydratedTables(db, client, organizationId, [
+          'organizations',
+          'organization_settings',
+          'activity_logs',
+        ]);
+        if (hydrateErr) return hydrateErr;
+
+        const repo = createGymLocalRepository(db);
+        const [organization, settingsRows, activityLogs, profileRes] = await Promise.all([
+          repo.getOrganization(organizationId),
+          repo.listOrganizationSettings(organizationId),
+          repo.listActivityLogs(organizationId, 200),
+          hasValidUserId && userId && client && isOnlineNow()
+            ? client.from('profiles').select('*').eq('id', userId).maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+        ]);
+
+        if (!organization) {
+          return errorResult('NOT_FOUND', 'Organization details not found locally or remotely.');
+        }
+
+        const logoSignedUrl =
+          client && isOnlineNow()
+            ? await getOrganizationLogoSignedUrl(client, organization.logo_url)
+            : null;
+
+        return okResult({
+          organization,
+          logoSignedUrl,
+          settings: normalizeOrganizationSettings(settingsRows),
+          ownerProfile: (profileRes.data as ProfileRecord | null) ?? null,
+          activityLogs,
+        });
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
       const [orgRes, settingsRes, profileRes, logsRes] = await Promise.all([
-        client
-          .from('organizations')
-          .select('*')
-          .eq('id', organizationId)
-          .single(),
-        client
+        directClient.from('organizations').select('*').eq('id', organizationId).single(),
+        directClient
           .from('organization_settings')
           .select('*')
           .eq('organization_id', organizationId),
         hasValidUserId && userId
-          ? client.from('profiles').select('*').eq('id', userId).maybeSingle()
+          ? directClient.from('profiles').select('*').eq('id', userId).maybeSingle()
           : Promise.resolve({ data: null, error: null }),
-        client
+        directClient
           .from('activity_logs')
           .select('*')
           .eq('organization_id', organizationId)
@@ -188,16 +241,13 @@ export function createSettingsService(
       }
 
       if (logsRes.error) {
-        const mapped = mapGymDatabaseError(
-          logsRes.error,
-          'Failed to load activity logs.'
-        );
+        const mapped = mapGymDatabaseError(logsRes.error, 'Failed to load activity logs.');
         return errorResult(mapped.code, mapped.message, mapped.details);
       }
 
       const organization = orgRes.data as OrganizationRecord;
       const logoSignedUrl = await getOrganizationLogoSignedUrl(
-        client,
+        directClient,
         organization.logo_url
       );
 
@@ -228,21 +278,206 @@ export function createSettingsService(
         businessProfile: BusinessProfileSettings;
       }>
     > {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const validationError = validateGymInfoPayload(payload);
       if (validationError) {
         return errorResult('VALIDATION_ERROR', validationError);
       }
 
+      const cleanBusinessProfile: BusinessProfileSettings = {
+        registrationNumber: payload.businessProfile.registrationNumber.trim(),
+        taxId: payload.businessProfile.taxId.trim(),
+        website: payload.businessProfile.website.trim(),
+        operatingHours: payload.businessProfile.operatingHours.trim(),
+        tagline: payload.businessProfile.tagline.trim(),
+        businessNotes: payload.businessProfile.businessNotes.trim(),
+      };
+
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const repo = createGymLocalRepository(db);
+        const existingOrg = await repo.getOrganization(organizationId);
+        if (!existingOrg) {
+          return errorResult('NOT_FOUND', 'Organization record not found.');
+        }
+
+        const existingSettings = await repo.listOrganizationSettings(organizationId);
+        const existingBp = existingSettings.find(
+          (s) => s.setting_key === SETTING_KEYS.BUSINESS_PROFILE
+        );
+        const bpId = existingBp?.id ?? generateClientUuid();
+
+        const orgBaseVersion = Number(existingOrg.version ?? 1);
+        const bpBaseVersion = Number(existingBp?.version ?? 1);
+        const pendingOrgMeta = await stampLocalPendingFields(db, orgBaseVersion);
+        const pendingBpMeta = await stampLocalPendingFields(db, bpBaseVersion);
+
+        const updateOrgFields: Record<string, unknown> = {
+          name: payload.name.trim(),
+          address: payload.address?.trim() || null,
+          contact_number: payload.contact_number?.trim() || null,
+          email: payload.email?.trim() || null,
+          currency: payload.currency.trim().toUpperCase(),
+          timezone: payload.timezone.trim(),
+        };
+
+        let logoAction: 'gym_logo_updated' | 'gym_logo_removed' | null = null;
+        if (logoOptions?.logoFile) {
+          logoAction = 'gym_logo_updated';
+        } else if (logoOptions?.removeLogo) {
+          updateOrgFields.logo_url = null;
+          logoAction = 'gym_logo_removed';
+        }
+
+        const localOrg: OrganizationRecord = {
+          ...existingOrg,
+          ...(updateOrgFields as Partial<OrganizationRecord>),
+          ...pendingOrgMeta,
+        };
+
+        const localBp: OrganizationSettingRecord = {
+          id: bpId,
+          organization_id: organizationId,
+          setting_key: SETTING_KEYS.BUSINESS_PROFILE,
+          setting_value: cleanBusinessProfile as unknown as Record<string, unknown>,
+          created_at: existingBp?.created_at ?? pendingBpMeta.updated_at,
+          updated_at: pendingBpMeta.updated_at,
+          ...pendingBpMeta,
+        };
+
+        const logId = generateClientUuid();
+        const validUserId = userId && validateUuid(userId).valid ? userId : null;
+        const logRecord: ActivityLogRecord = {
+          id: logId,
+          organization_id: organizationId,
+          user_id: validUserId,
+          action: logoAction ?? 'gym_info_updated',
+          entity_type: 'organization',
+          entity_id: organizationId,
+          description: logoAction
+            ? `Updated gym details and ${logoAction === 'gym_logo_updated' ? 'uploaded new logo' : 'removed logo'} for ${localOrg.name}.`
+            : `Updated gym profile (${localOrg.name}, ${localOrg.currency}, ${localOrg.timezone}).`,
+          metadata: {
+            currency: localOrg.currency,
+            timezone: localOrg.timezone,
+            logoChanged: Boolean(logoAction),
+          },
+          created_at: pendingOrgMeta.updated_at,
+          ...pendingOrgMeta,
+        };
+
+        await db.transaction(
+          'rw',
+          [
+            db.organizations,
+            db.organization_settings,
+            db.activity_logs,
+            db.sync_queue,
+            db.sync_metadata,
+          ],
+          async () => {
+            await db.organizations.put(localOrg);
+            await db.organization_settings.put(localBp);
+            await db.activity_logs.put(logRecord);
+
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'organizations',
+              record_id: organizationId,
+              operation: 'UPDATE',
+              payload: updateOrgFields,
+              base_version: orgBaseVersion,
+              pending_blob: logoOptions?.logoFile ?? null,
+              pending_blob_kind: logoOptions?.logoFile ? 'organization_logo' : null,
+              pending_blob_name: logoOptions?.logoFile?.name ?? null,
+              pending_blob_mime: logoOptions?.logoFile?.type ?? null,
+            });
+
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'organization_settings',
+              record_id: bpId,
+              operation: 'INSERT',
+              payload: {
+                organization_id: organizationId,
+                setting_key: SETTING_KEYS.BUSINESS_PROFILE,
+                setting_value: cleanBusinessProfile,
+              },
+              base_version: bpBaseVersion,
+            });
+
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'activity_logs',
+              record_id: logId,
+              operation: 'INSERT',
+              payload: {
+                organization_id: organizationId,
+                user_id: validUserId,
+                action: logRecord.action,
+                entity_type: logRecord.entity_type,
+                entity_id: logRecord.entity_id,
+                description: logRecord.description,
+                metadata: logRecord.metadata,
+              },
+              base_version: 1,
+            });
+          }
+        );
+
+        const pushRes = await pushAndInspectMutationOutcome({
+          db,
+          client,
+          organizationId,
+          tableName: 'organizations',
+          recordId: organizationId,
+          resolveClient,
+          syncNowFn: syncNow,
+        });
+
+        if (pushRes.error) return pushRes.error;
+
+        const latestOrg = (await repo.getOrganization(organizationId)) ?? localOrg;
+        if (
+          pushRes.syncedNow &&
+          (logoOptions?.logoFile || logoOptions?.removeLogo) &&
+          logoOptions?.currentLogoPath &&
+          logoOptions.currentLogoPath !== latestOrg.logo_url &&
+          client
+        ) {
+          await removeOrganizationLogo(client, logoOptions.currentLogoPath);
+        }
+
+        const logoSignedUrl =
+          client && isOnlineNow()
+            ? await getOrganizationLogoSignedUrl(client, latestOrg.logo_url)
+            : null;
+
+        return okResult({
+          organization: latestOrg,
+          logoSignedUrl,
+          businessProfile: cleanBusinessProfile,
+        });
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
       let nextLogoPath: string | null | undefined = undefined;
       let logoAction: 'gym_logo_updated' | 'gym_logo_removed' | null = null;
 
       if (logoOptions?.logoFile) {
         const uploadRes = await uploadOrganizationLogo(
-          client,
+          directClient,
           organizationId,
           logoOptions.logoFile
         );
@@ -272,7 +507,7 @@ export function createSettingsService(
         updateFields.logo_url = nextLogoPath;
       }
 
-      const { data: orgData, error: orgError } = await client
+      const { data: orgData, error: orgError } = await directClient
         .from('organizations')
         .update(updateFields)
         .eq('id', organizationId)
@@ -281,7 +516,7 @@ export function createSettingsService(
 
       if (orgError || !orgData) {
         if (nextLogoPath && typeof nextLogoPath === 'string') {
-          await removeOrganizationLogo(client, nextLogoPath);
+          await removeOrganizationLogo(directClient, nextLogoPath);
         }
         const mapped = mapGymDatabaseError(
           orgError,
@@ -295,28 +530,17 @@ export function createSettingsService(
         logoOptions?.currentLogoPath &&
         logoOptions.currentLogoPath !== nextLogoPath
       ) {
-        await removeOrganizationLogo(client, logoOptions.currentLogoPath);
+        await removeOrganizationLogo(directClient, logoOptions.currentLogoPath);
       }
 
-      const cleanBusinessProfile: BusinessProfileSettings = {
-        registrationNumber: payload.businessProfile.registrationNumber.trim(),
-        taxId: payload.businessProfile.taxId.trim(),
-        website: payload.businessProfile.website.trim(),
-        operatingHours: payload.businessProfile.operatingHours.trim(),
-        tagline: payload.businessProfile.tagline.trim(),
-        businessNotes: payload.businessProfile.businessNotes.trim(),
-      };
-
-      const { error: bpError } = await client
-        .from('organization_settings')
-        .upsert(
-          {
-            organization_id: organizationId,
-            setting_key: SETTING_KEYS.BUSINESS_PROFILE,
-            setting_value: cleanBusinessProfile,
-          },
-          { onConflict: 'organization_id,setting_key' }
-        );
+      const { error: bpError } = await directClient.from('organization_settings').upsert(
+        {
+          organization_id: organizationId,
+          setting_key: SETTING_KEYS.BUSINESS_PROFILE,
+          setting_value: cleanBusinessProfile,
+        },
+        { onConflict: 'organization_id,setting_key' }
+      );
 
       if (bpError) {
         const mapped = mapGymDatabaseError(
@@ -328,11 +552,11 @@ export function createSettingsService(
 
       const updatedOrg = orgData as OrganizationRecord;
       const logoSignedUrl = await getOrganizationLogoSignedUrl(
-        client,
+        directClient,
         updatedOrg.logo_url
       );
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(directClient, {
         organizationId,
         userId: userId && validateUuid(userId).valid ? userId : null,
         action: logoAction ?? 'gym_info_updated',
@@ -361,9 +585,13 @@ export function createSettingsService(
       nextSettings: GymApplicationSettings,
       changedSectionLabel = 'Application Settings'
     ): Promise<ServiceResult<GymApplicationSettings>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const validations = [
         validateExpiryAlertConfig(nextSettings.expiryReminderPeriods),
@@ -381,9 +609,7 @@ export function createSettingsService(
         ...nextSettings,
         expiryReminderPeriods: {
           primaryDays: Math.trunc(nextSettings.expiryReminderPeriods.primaryDays),
-          secondaryDays: Math.trunc(
-            nextSettings.expiryReminderPeriods.secondaryDays
-          ),
+          secondaryDays: Math.trunc(nextSettings.expiryReminderPeriods.secondaryDays),
         },
         receiptCustomization: {
           ...nextSettings.receiptCustomization,
@@ -396,9 +622,7 @@ export function createSettingsService(
           defaultDiscountAmount: Number(
             Number(nextSettings.defaultMembershipSettings.defaultDiscountAmount || 0).toFixed(2)
           ),
-          gracePeriodDays: Math.trunc(
-            nextSettings.defaultMembershipSettings.gracePeriodDays
-          ),
+          gracePeriodDays: Math.trunc(nextSettings.defaultMembershipSettings.gracePeriodDays),
         },
         paymentMethods: nextSettings.paymentMethods.map((m) => ({
           ...m,
@@ -454,19 +678,113 @@ export function createSettingsService(
         },
       ];
 
-      const { error } = await client
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const repo = createGymLocalRepository(db);
+        const existingSettings = await repo.listOrganizationSettings(organizationId);
+        const byKey = new Map(existingSettings.map((s) => [s.setting_key, s]));
+        const validUserId = userId && validateUuid(userId).valid ? userId : null;
+        const logId = generateClientUuid();
+        const nowIso = new Date().toISOString();
+
+        let lastSettingId = '';
+        await db.transaction(
+          'rw',
+          [db.organization_settings, db.activity_logs, db.sync_queue, db.sync_metadata],
+          async () => {
+            for (const row of rowsToUpsert) {
+              const prev = byKey.get(row.setting_key);
+              const recId = prev?.id ?? generateClientUuid();
+              lastSettingId = recId;
+              const baseVer = Number(prev?.version ?? 1);
+              const pendingMeta = await stampLocalPendingFields(db, baseVer);
+              const record: OrganizationSettingRecord = {
+                id: recId,
+                organization_id: organizationId,
+                setting_key: row.setting_key,
+                setting_value: row.setting_value as unknown as Record<string, unknown>,
+                created_at: prev?.created_at ?? nowIso,
+                updated_at: nowIso,
+                ...pendingMeta,
+              };
+              await db.organization_settings.put(record);
+              await enqueueMutation(db, {
+                organization_id: organizationId,
+                table_name: 'organization_settings',
+                record_id: recId,
+                operation: 'INSERT',
+                payload: row,
+                base_version: baseVer,
+              });
+            }
+
+            const logMeta = await stampLocalPendingFields(db, 1);
+            const logRecord: ActivityLogRecord = {
+              id: logId,
+              organization_id: organizationId,
+              user_id: validUserId,
+              action: 'app_settings_updated',
+              entity_type: 'organization_settings',
+              entity_id: organizationId,
+              description: `Updated ${changedSectionLabel} (expiry alerts: ${cleanSettings.expiryReminderPeriods.primaryDays}d / ${cleanSettings.expiryReminderPeriods.secondaryDays}d).`,
+              metadata: {
+                section: changedSectionLabel,
+                expiryAlertDays: cleanSettings.expiryReminderPeriods,
+                allowPartialPayments:
+                  cleanSettings.defaultMembershipSettings.allowPartialPayments,
+              },
+              created_at: nowIso,
+              ...logMeta,
+            };
+            await db.activity_logs.put(logRecord);
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'activity_logs',
+              record_id: logId,
+              operation: 'INSERT',
+              payload: {
+                organization_id: organizationId,
+                user_id: validUserId,
+                action: logRecord.action,
+                entity_type: logRecord.entity_type,
+                entity_id: logRecord.entity_id,
+                description: logRecord.description,
+                metadata: logRecord.metadata,
+              },
+              base_version: 1,
+            });
+          }
+        );
+
+        const pushRes = await pushAndInspectMutationOutcome({
+          db,
+          client,
+          organizationId,
+          tableName: 'organization_settings',
+          recordId: lastSettingId,
+          resolveClient,
+          syncNowFn: syncNow,
+        });
+
+        if (pushRes.error) return pushRes.error;
+        return okResult(cleanSettings);
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
+      const { error } = await directClient
         .from('organization_settings')
         .upsert(rowsToUpsert, { onConflict: 'organization_id,setting_key' });
 
       if (error) {
-        const mapped = mapGymDatabaseError(
-          error,
-          'Failed to save application settings.'
-        );
+        const mapped = mapGymDatabaseError(error, 'Failed to save application settings.');
         return errorResult(mapped.code, mapped.message, mapped.details);
       }
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(directClient, {
         organizationId,
         userId: userId && validateUuid(userId).valid ? userId : null,
         action: 'app_settings_updated',
@@ -544,7 +862,7 @@ export function createSettingsService(
         );
       }
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(client, {
         organizationId,
         userId,
         action: 'owner_profile_updated',
@@ -590,7 +908,7 @@ export function createSettingsService(
         );
       }
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(client, {
         organizationId,
         userId,
         action: 'owner_password_changed',
@@ -639,7 +957,7 @@ export function createSettingsService(
         );
       }
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(client, {
         organizationId,
         userId: validateUuid(userId).valid ? userId : null,
         action: 'password_reset_requested',
@@ -655,11 +973,32 @@ export function createSettingsService(
       organizationId: string,
       limit = 200
     ): Promise<ServiceResult<ActivityLogRecord[]>> {
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
+
+      const { db, client } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const hydrateErr = await ensureHydratedTables(db, client, organizationId, [
+          'activity_logs',
+        ]);
+        if (hydrateErr) return hydrateErr;
+
+        return okResult(
+          await createGymLocalRepository(db).listActivityLogs(organizationId, limit)
+        );
+      }
+
       const resolved = requireClient(organizationId);
       if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const directClient = resolved.client;
 
-      const { data, error } = await client
+      const { data, error } = await directClient
         .from('activity_logs')
         .select('*')
         .eq('organization_id', organizationId)
@@ -667,10 +1006,7 @@ export function createSettingsService(
         .limit(limit);
 
       if (error) {
-        const mapped = mapGymDatabaseError(
-          error,
-          'Failed to load activity logs.'
-        );
+        const mapped = mapGymDatabaseError(error, 'Failed to load activity logs.');
         return errorResult(mapped.code, mapped.message, mapped.details);
       }
 
@@ -682,12 +1018,194 @@ export function createSettingsService(
       userId: string | null,
       dataset: ExportDatasetType
     ): Promise<ServiceResult<CsvExportResult>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const todayIso = getTodayIsoDate();
-      const orgRes = await client
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const repo = createGymLocalRepository(db);
+        const org = await repo.getOrganization(organizationId);
+        if (!org) {
+          return errorResult('NOT_FOUND', 'Organization not found for export.');
+        }
+
+        const currency = org.currency || 'USD';
+        const safeOrgSlug =
+          org.name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || 'gym';
+
+        let csvContent = '';
+        let rowCount = 0;
+
+        if (dataset === 'members') {
+          const [members, memberships] = await Promise.all([
+            repo.listMembers(organizationId),
+            repo.listMemberships(organizationId),
+          ]);
+          const sortedMs = [...memberships].sort((a, b) =>
+            b.expiry_date.localeCompare(a.expiry_date)
+          );
+          const latestStatus = new Map<string, string>();
+          for (const ms of sortedMs) {
+            if (!latestStatus.has(ms.member_id)) {
+              latestStatus.set(ms.member_id, `${ms.status} (until ${ms.expiry_date})`);
+            }
+          }
+          csvContent = buildMembersCsv(members, latestStatus);
+          rowCount = members.length;
+        } else if (dataset === 'payments') {
+          const [payments, allMembers, memberships] = await Promise.all([
+            repo.listPayments(organizationId),
+            repo.listAllMembersIncludingDeleted(organizationId),
+            repo.listMemberships(organizationId),
+          ]);
+          const memberMap = new Map(allMembers.map((m) => [m.id, m]));
+          const membershipMap = new Map(memberships.map((ms) => [ms.id, ms]));
+          const byMembership = new Map<string, PaymentRecord[]>();
+          for (const p of payments) {
+            const list = byMembership.get(p.membership_id) ?? [];
+            list.push(p);
+            byMembership.set(p.membership_id, list);
+          }
+
+          const rows: PaymentCsvRow[] = payments.map((p) => {
+            const member = memberMap.get(p.member_id);
+            const ms = membershipMap.get(p.membership_id);
+            const breakdown = calculateReceiptBalances(
+              ms?.total_fee ?? p.amount,
+              ms?.discount ?? 0,
+              byMembership.get(p.membership_id) ?? [p],
+              p.id
+            );
+            return {
+              receiptNumber: p.receipt_number || `RCP-${p.id.slice(0, 8).toUpperCase()}`,
+              paymentDate: p.payment_date.slice(0, 10),
+              memberName: member?.full_name ?? 'Member',
+              memberCode: member?.member_code ?? '',
+              planName: ms?.plan_name_snapshot ?? 'Membership',
+              paymentMethod: formatPaymentMethodLabel(p.payment_method),
+              referenceNumber: p.reference_number ?? '',
+              paymentStatus: formatPaymentStatusLabel(p.payment_status),
+              amount: Number(p.amount || 0),
+              previousBalance: breakdown.previousBalance,
+              remainingBalance: breakdown.remainingBalance,
+              notes: p.notes ?? '',
+            };
+          });
+          csvContent = buildPaymentsCsv(rows, currency);
+          rowCount = rows.length;
+        } else if (dataset === 'expenses') {
+          const expenses = await repo.listExpenses(organizationId);
+          csvContent = formatExpensesCsv(expenses);
+          rowCount = expenses.length;
+        } else if (dataset === 'attendance') {
+          const [attList, allMembers] = await Promise.all([
+            repo.listAttendance(organizationId),
+            repo.listAllMembersIncludingDeleted(organizationId),
+          ]);
+          const memberMap = new Map(allMembers.map((m) => [m.id, m]));
+          const attendanceRows: AttendanceItemWithMember[] = attList.map((rec) => {
+            const m = memberMap.get(rec.member_id);
+            const mins = rec.check_out_time
+              ? calculateSessionMinutes(rec.check_in_time, rec.check_out_time)
+              : null;
+            return {
+              ...rec,
+              memberName: m?.full_name ?? 'Member',
+              memberCode: m?.member_code ?? null,
+              memberPhone: m?.phone ?? '',
+              photoUrl: m?.photo_url ?? null,
+              photoSignedUrl: null,
+              durationMinutes: mins,
+              durationFormatted: formatDurationFromMinutes(mins),
+              isActiveSession: !rec.check_out_time,
+            };
+          });
+          csvContent = buildAttendanceCsv(attendanceRows);
+          rowCount = attendanceRows.length;
+        } else {
+          const reportsSvc = createReportsService(resolveClient, serviceOptions);
+          const reportRes = await reportsSvc.getComprehensiveReports(organizationId, 'all');
+          if (!reportRes.ok || !reportRes.data) {
+            return errorResult(
+              reportRes.error?.code ?? 'REPORT_EXPORT_FAILED',
+              reportRes.error?.message ?? 'Failed to compile report export.'
+            );
+          }
+          csvContent = buildComprehensiveReportCsv(org, reportRes.data);
+          rowCount =
+            reportRes.data.statementRows.length +
+            reportRes.data.membership.planPopularity.length;
+        }
+
+        const filename = `${safeOrgSlug}-${dataset}-${todayIso}.csv`;
+        const logId = generateClientUuid();
+        const validUserId = userId && validateUuid(userId).valid ? userId : null;
+        const logMeta = await stampLocalPendingFields(db, 1);
+
+        const logRecord: ActivityLogRecord = {
+          id: logId,
+          organization_id: organizationId,
+          user_id: validUserId,
+          action: 'data_exported_csv',
+          entity_type: 'data_export',
+          entity_id: organizationId,
+          description: `Exported ${dataset} dataset (${rowCount} records) to ${filename}.`,
+          metadata: { dataset, filename, rowCount },
+          created_at: logMeta.updated_at,
+          ...logMeta,
+        };
+
+        await db.transaction(
+          'rw',
+          [db.activity_logs, db.sync_queue, db.sync_metadata],
+          async () => {
+            await db.activity_logs.put(logRecord);
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'activity_logs',
+              record_id: logId,
+              operation: 'INSERT',
+              payload: {
+                organization_id: organizationId,
+                user_id: validUserId,
+                action: logRecord.action,
+                entity_type: logRecord.entity_type,
+                entity_id: logRecord.entity_id,
+                description: logRecord.description,
+                metadata: logRecord.metadata,
+              },
+              base_version: 1,
+            });
+          }
+        );
+
+        if (client && isOnlineNow()) {
+          void syncNow();
+        }
+
+        return okResult({
+          dataset,
+          filename,
+          csvContent,
+          rowCount,
+        });
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
+      const orgRes = await directClient
         .from('organizations')
         .select('id, name, currency')
         .eq('id', organizationId)
@@ -714,13 +1232,13 @@ export function createSettingsService(
 
       if (dataset === 'members') {
         const [membersRes, membershipsRes] = await Promise.all([
-          client
+          directClient
             .from('gym_members')
             .select('*')
             .eq('organization_id', organizationId)
             .is('deleted_at', null)
             .order('created_at', { ascending: false }),
-          client
+          directClient
             .from('memberships')
             .select('member_id, status, expiry_date')
             .eq('organization_id', organizationId)
@@ -748,16 +1266,16 @@ export function createSettingsService(
         rowCount = members.length;
       } else if (dataset === 'payments') {
         const [paymentsRes, membersRes, membershipsRes] = await Promise.all([
-          client
+          directClient
             .from('payments')
             .select('*')
             .eq('organization_id', organizationId)
             .order('payment_date', { ascending: false }),
-          client
+          directClient
             .from('gym_members')
             .select('id, member_code, full_name')
             .eq('organization_id', organizationId),
-          client
+          directClient
             .from('memberships')
             .select('id, plan_name_snapshot, total_fee, discount')
             .eq('organization_id', organizationId),
@@ -825,7 +1343,7 @@ export function createSettingsService(
         csvContent = buildPaymentsCsv(rows, currency);
         rowCount = rows.length;
       } else if (dataset === 'expenses') {
-        const { data: expData, error: expErr } = await client
+        const { data: expData, error: expErr } = await directClient
           .from('expenses')
           .select('*')
           .eq('organization_id', organizationId)
@@ -841,13 +1359,13 @@ export function createSettingsService(
         rowCount = expenses.length;
       } else if (dataset === 'attendance') {
         const [attRes, membersRes] = await Promise.all([
-          client
+          directClient
             .from('attendance')
             .select('*')
             .eq('organization_id', organizationId)
             .order('attendance_date', { ascending: false })
             .order('check_in_time', { ascending: false }),
-          client
+          directClient
             .from('gym_members')
             .select('id, member_code, full_name, phone, photo_url')
             .eq('organization_id', organizationId),
@@ -891,11 +1409,8 @@ export function createSettingsService(
         csvContent = buildAttendanceCsv(attendanceRows);
         rowCount = attendanceRows.length;
       } else {
-        const reportsSvc = createReportsService(() => client);
-        const reportRes = await reportsSvc.getComprehensiveReports(
-          organizationId,
-          'all'
-        );
+        const reportsSvc = createReportsService(() => directClient);
+        const reportRes = await reportsSvc.getComprehensiveReports(organizationId, 'all');
         if (!reportRes.ok || !reportRes.data) {
           return errorResult(
             reportRes.error?.code ?? 'REPORT_EXPORT_FAILED',
@@ -910,7 +1425,7 @@ export function createSettingsService(
 
       const filename = `${safeOrgSlug}-${dataset}-${todayIso}.csv`;
 
-      await appendActivityLog(client, {
+      await appendActivityLogDirect(directClient, {
         organizationId,
         userId: userId && validateUuid(userId).valid ? userId : null,
         action: 'data_exported_csv',

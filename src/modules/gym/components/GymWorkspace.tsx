@@ -135,11 +135,15 @@ export function GymWorkspace({
               <code className="font-mono-data">
                 0008_audit_security_and_consistency_fixes.sql
               </code>
-              , and{' '}
+              ,{' '}
               <code className="font-mono-data">
                 0009_rls_and_financial_security_finalization.sql
+              </code>
+              , and{' '}
+              <code className="font-mono-data">
+                0010_local_first_realtime_sync.sql
               </code>{' '}
-              to provision all 16 organization-scoped tables, member codes, renewal links, receipt numbers, attendance tracking, duplicate session guards, trainer roster, synchronized salary payroll, hardened RLS/immutability policies, and Storage buckets.
+              to provision all 16 organization-scoped tables, version tracking, idempotent RPCs, Realtime publication channels, member codes, renewal links, receipt numbers, attendance tracking, duplicate session guards, trainer roster, synchronized salary payroll, hardened RLS/immutability policies, and Storage buckets.
             </p>
           </div>
           <div>

@@ -6,18 +6,30 @@ import {
   getExpenseReceiptSignedUrl,
   removeExpenseReceipt,
 } from '../../../core/services/storageService';
-import type { ExpenseCategory, ExpenseRecord, PaymentMethod } from '../../../core/types/database';
+import type { ExpenseCategory, ExpenseRecord } from '../../../core/types/database';
 import type { ServiceResult } from '../../../core/types/platform';
 import { validateUuid } from '../../../core/validation/validators';
+import { createGymLocalRepository } from '../../../database/repositories/gymRepositories';
+import { enqueueMutation } from '../../../services/sync/syncQueue';
 import { mapGymDatabaseError } from './errorMapper';
 import { validateExpensePayload, type ExpenseFormPayload } from '../utils/expenseCalculations';
+import {
+  ensureHydratedTables,
+  generateClientUuid,
+  isOnlineNow,
+  pushAndInspectMutationOutcome,
+  resolveLocalContext,
+  stampLocalPendingFields,
+  type LocalServiceOptions,
+} from './localFirstHelper';
 
 export interface ExpenseItem extends ExpenseRecord {
   receiptSignedUrl: string | null;
 }
 
 export function createExpenseService(
-  resolveClient: () => SupabaseClient | null = getSupabaseClient
+  resolveClient: () => SupabaseClient | null = getSupabaseClient,
+  serviceOptions?: LocalServiceOptions
 ) {
   function requireClient(
     organizationId: string
@@ -25,7 +37,10 @@ export function createExpenseService(
     const orgCheck = validateUuid(organizationId);
     if (!orgCheck.valid) {
       return {
-        error: errorResult('INVALID_ORGANIZATION', orgCheck.error || 'Invalid organization ID.'),
+        error: errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        ),
       };
     }
     const client = resolveClient();
@@ -48,11 +63,43 @@ export function createExpenseService(
         search?: string;
       }
     ): Promise<ServiceResult<ExpenseItem[]>> {
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
+
+      const { db, client } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const hydrateErr = await ensureHydratedTables(db, client, organizationId, ['expenses']);
+        if (hydrateErr) return hydrateErr;
+
+        const repo = createGymLocalRepository(db);
+        const filtered = await repo.listExpenses(organizationId, filter);
+
+        const items: ExpenseItem[] = [];
+        for (const exp of filtered) {
+          let signedUrl: string | null = null;
+          if (exp.receipt_url && client && isOnlineNow()) {
+            signedUrl = await getExpenseReceiptSignedUrl(client, exp.receipt_url, 3600);
+          }
+          items.push({
+            ...exp,
+            receiptSignedUrl: signedUrl,
+          });
+        }
+
+        return okResult(items);
+      }
+
       const resolved = requireClient(organizationId);
       if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const directClient = resolved.client;
 
-      let query = client
+      let query = directClient
         .from('expenses')
         .select('*')
         .eq('organization_id', organizationId)
@@ -81,12 +128,11 @@ export function createExpenseService(
         return matchTitle || matchDesc || matchCat;
       });
 
-      // Fetch signed URLs for receipts
       const items: ExpenseItem[] = [];
       for (const exp of filtered) {
         let signedUrl: string | null = null;
         if (exp.receipt_url) {
-          signedUrl = await getExpenseReceiptSignedUrl(client, exp.receipt_url, 3600);
+          signedUrl = await getExpenseReceiptSignedUrl(directClient, exp.receipt_url, 3600);
         }
         items.push({
           ...exp,
@@ -102,16 +148,84 @@ export function createExpenseService(
       payload: ExpenseFormPayload,
       receiptFile?: File | null
     ): Promise<ServiceResult<ExpenseRecord>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const validationError = validateExpensePayload(payload);
       if (validationError) {
         return errorResult('INVALID_EXPENSE_DATA', validationError);
       }
 
-      // Insert initial record without receipt_url first to get ID
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const expenseId = generateClientUuid();
+        const pendingMeta = await stampLocalPendingFields(db, 1);
+
+        const insertData = {
+          organization_id: organizationId,
+          category: payload.category,
+          title: payload.title.trim(),
+          description: payload.description ? payload.description.trim() : null,
+          amount: Number(payload.amount),
+          expense_date: payload.expense_date,
+          payment_method: payload.payment_method,
+          receipt_url: null,
+        };
+
+        const localExpense: ExpenseRecord = {
+          id: expenseId,
+          ...insertData,
+          source_salary_payment_id: null,
+          created_at: pendingMeta.updated_at,
+          updated_at: pendingMeta.updated_at,
+          ...pendingMeta,
+        };
+
+        await db.transaction(
+          'rw',
+          [db.expenses, db.sync_queue, db.sync_metadata],
+          async () => {
+            await db.expenses.put(localExpense);
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'expenses',
+              record_id: expenseId,
+              operation: 'INSERT',
+              payload: insertData,
+              base_version: 1,
+              pending_blob: receiptFile ?? null,
+              pending_blob_kind: receiptFile ? 'expense_receipt' : null,
+              pending_blob_name: receiptFile?.name ?? null,
+              pending_blob_mime: receiptFile?.type ?? null,
+            });
+          }
+        );
+
+        const pushRes = await pushAndInspectMutationOutcome({
+          db,
+          client,
+          organizationId,
+          tableName: 'expenses',
+          recordId: expenseId,
+          resolveClient,
+          syncNowFn: syncNow,
+        });
+
+        if (pushRes.error) return pushRes.error;
+        const latest = await db.expenses.get(expenseId);
+        return okResult(latest ?? localExpense);
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
       const insertData = {
         organization_id: organizationId,
         category: payload.category,
@@ -123,7 +237,7 @@ export function createExpenseService(
         receipt_url: null,
       };
 
-      const { data, error } = await client
+      const { data, error } = await directClient
         .from('expenses')
         .insert(insertData)
         .select('*')
@@ -136,9 +250,13 @@ export function createExpenseService(
 
       const created = data as ExpenseRecord;
 
-      // Handle receipt upload if provided
       if (receiptFile) {
-        const uploadRes = await uploadExpenseReceipt(client, organizationId, created.id, receiptFile);
+        const uploadRes = await uploadExpenseReceipt(
+          directClient,
+          organizationId,
+          created.id,
+          receiptFile
+        );
         if (!uploadRes.ok || !uploadRes.data) {
           return errorResult(
             uploadRes.error?.code || 'UPLOAD_FAILED',
@@ -147,7 +265,7 @@ export function createExpenseService(
         }
 
         const receiptPath = uploadRes.data;
-        const { data: updateData, error: updateError } = await client
+        const { data: updateData, error: updateError } = await directClient
           .from('expenses')
           .update({ receipt_url: receiptPath })
           .eq('id', created.id)
@@ -156,7 +274,7 @@ export function createExpenseService(
           .single();
 
         if (updateError || !updateData) {
-          await removeExpenseReceipt(client, receiptPath);
+          await removeExpenseReceipt(directClient, receiptPath);
           const mapped = mapGymDatabaseError(
             updateError,
             'Expense was saved, but attaching the uploaded receipt failed.'
@@ -177,9 +295,13 @@ export function createExpenseService(
       receiptFile?: File | null,
       removeExistingReceipt = false
     ): Promise<ServiceResult<ExpenseRecord>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const idCheck = validateUuid(expenseId);
       if (!idCheck.valid) {
@@ -191,8 +313,90 @@ export function createExpenseService(
         return errorResult('INVALID_EXPENSE_DATA', validationError);
       }
 
-      // Fetch existing expense
-      const { data: existing, error: fetchError } = await client
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const existing = await db.expenses.get(expenseId);
+        if (!existing || existing.organization_id !== organizationId) {
+          return errorResult('EXPENSE_NOT_FOUND', 'Expense record not found.');
+        }
+
+        if (existing.source_salary_payment_id) {
+          return errorResult(
+            'SALARY_EXPENSE_LOCKED',
+            'Salary-linked expenses are locked financial records and cannot be edited directly.'
+          );
+        }
+
+        const previousReceiptPath = existing.receipt_url;
+        const baseVersion = Number(existing.version ?? 1);
+        const pendingMeta = await stampLocalPendingFields(db, baseVersion);
+
+        const updatePayload: Record<string, unknown> = {
+          category: payload.category,
+          title: payload.title.trim(),
+          description: payload.description ? payload.description.trim() : null,
+          amount: Number(payload.amount),
+          expense_date: payload.expense_date,
+          payment_method: payload.payment_method,
+          receipt_url: removeExistingReceipt ? null : existing.receipt_url,
+        };
+
+        const updatedLocal: ExpenseRecord = {
+          ...existing,
+          ...(updatePayload as Partial<ExpenseRecord>),
+          ...pendingMeta,
+        };
+
+        await db.transaction(
+          'rw',
+          [db.expenses, db.sync_queue, db.sync_metadata],
+          async () => {
+            await db.expenses.put(updatedLocal);
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'expenses',
+              record_id: expenseId,
+              operation: 'UPDATE',
+              payload: updatePayload,
+              base_version: baseVersion,
+              pending_blob: receiptFile ?? null,
+              pending_blob_kind: receiptFile ? 'expense_receipt' : null,
+              pending_blob_name: receiptFile?.name ?? null,
+              pending_blob_mime: receiptFile?.type ?? null,
+            });
+          }
+        );
+
+        const pushRes = await pushAndInspectMutationOutcome({
+          db,
+          client,
+          organizationId,
+          tableName: 'expenses',
+          recordId: expenseId,
+          resolveClient,
+          syncNowFn: syncNow,
+        });
+
+        if (pushRes.error) return pushRes.error;
+        if (
+          pushRes.syncedNow &&
+          (receiptFile || removeExistingReceipt) &&
+          previousReceiptPath &&
+          client
+        ) {
+          await removeExpenseReceipt(client, previousReceiptPath);
+        }
+
+        const latest = await db.expenses.get(expenseId);
+        return okResult(latest ?? updatedLocal);
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
+      const { data: existing, error: fetchError } = await directClient
         .from('expenses')
         .select('*')
         .eq('id', expenseId)
@@ -206,19 +410,27 @@ export function createExpenseService(
       let newReceiptUrl = existing.receipt_url;
 
       if (removeExistingReceipt && existing.receipt_url) {
-        await removeExpenseReceipt(client, existing.receipt_url);
+        await removeExpenseReceipt(directClient, existing.receipt_url);
         newReceiptUrl = null;
       }
 
       if (receiptFile) {
         if (existing.receipt_url) {
-          await removeExpenseReceipt(client, existing.receipt_url);
+          await removeExpenseReceipt(directClient, existing.receipt_url);
         }
-        const uploadRes = await uploadExpenseReceipt(client, organizationId, expenseId, receiptFile);
+        const uploadRes = await uploadExpenseReceipt(
+          directClient,
+          organizationId,
+          expenseId,
+          receiptFile
+        );
         if (uploadRes.ok && uploadRes.data) {
           newReceiptUrl = uploadRes.data;
         } else {
-          return errorResult(uploadRes.error?.code || 'UPLOAD_FAILED', uploadRes.error?.message || 'Failed to upload receipt.');
+          return errorResult(
+            uploadRes.error?.code || 'UPLOAD_FAILED',
+            uploadRes.error?.message || 'Failed to upload receipt.'
+          );
         }
       }
 
@@ -233,7 +445,7 @@ export function createExpenseService(
         updated_at: new Date().toISOString(),
       };
 
-      const { data, error } = await client
+      const { data, error } = await directClient
         .from('expenses')
         .update(updatePayload)
         .eq('id', expenseId)
@@ -253,17 +465,77 @@ export function createExpenseService(
       organizationId: string,
       expenseId: string
     ): Promise<ServiceResult<void>> {
-      const resolved = requireClient(organizationId);
-      if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
 
       const idCheck = validateUuid(expenseId);
       if (!idCheck.valid) {
         return errorResult('INVALID_EXPENSE_ID', 'Invalid expense ID.');
       }
 
-      // Fetch expense first to verify existence and salary-lock status
-      const { data: existing, error: fetchError } = await client
+      const { db, client, syncNow } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const existing = await db.expenses.get(expenseId);
+        if (!existing || existing.organization_id !== organizationId) {
+          return errorResult('EXPENSE_NOT_FOUND', 'Expense record not found.');
+        }
+
+        if (existing.source_salary_payment_id) {
+          return errorResult(
+            'SALARY_EXPENSE_LOCKED',
+            'This expense is linked to an official trainer salary disbursement and cannot be deleted directly. Delete the salary payment from the trainer profile instead.'
+          );
+        }
+
+        await db.transaction(
+          'rw',
+          [db.expenses, db.sync_queue, db.sync_metadata],
+          async () => {
+            await db.expenses.delete(expenseId);
+            await enqueueMutation(db, {
+              organization_id: organizationId,
+              table_name: 'expenses',
+              record_id: expenseId,
+              operation: 'DELETE',
+              payload: { id: expenseId },
+              base_version: Number(existing.version ?? 1),
+            });
+          }
+        );
+
+        const pushRes = await pushAndInspectMutationOutcome({
+          db,
+          client,
+          organizationId,
+          tableName: 'expenses',
+          recordId: expenseId,
+          resolveClient,
+          syncNowFn: syncNow,
+        });
+
+        if (pushRes.error) {
+          await db.expenses.put(existing);
+          return pushRes.error;
+        }
+
+        if (pushRes.syncedNow && existing.receipt_url && client) {
+          await removeExpenseReceipt(client, existing.receipt_url);
+        }
+
+        return okResult(undefined);
+      }
+
+      const resolved = requireClient(organizationId);
+      if ('error' in resolved) return resolved.error;
+      const directClient = resolved.client;
+
+      const { data: existing, error: fetchError } = await directClient
         .from('expenses')
         .select('receipt_url, source_salary_payment_id')
         .eq('id', expenseId)
@@ -283,10 +555,10 @@ export function createExpenseService(
       }
 
       if (existing.receipt_url) {
-        await removeExpenseReceipt(client, existing.receipt_url);
+        await removeExpenseReceipt(directClient, existing.receipt_url);
       }
 
-      const { error } = await client
+      const { error } = await directClient
         .from('expenses')
         .delete()
         .eq('id', expenseId)

@@ -24,6 +24,7 @@ import {
   settingsService,
   type SettingsWorkspaceData,
 } from '../services/settingsService';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import { ActivityLogsSettingsPanel } from '../components/settings/ActivityLogsSettingsPanel';
 import { AppPreferencesSettingsPanel } from '../components/settings/AppPreferencesSettingsPanel';
 import { BackupExportSettingsPanel } from '../components/settings/BackupExportSettingsPanel';
@@ -70,27 +71,45 @@ export function SettingsPage({
   const [isRefreshingLogs, setIsRefreshingLogs] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadWorkspace = useCallback(async () => {
-    if (!orgId || !isAuthorizedOwner) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    ['organizations', 'organization_settings', 'activity_logs'],
+    orgId
+  );
 
-    setIsLoading(true);
-    setError(null);
+  const loadWorkspace = useCallback(
+    async (silent = false) => {
+      if (!orgId || !isAuthorizedOwner) {
+        setIsLoading(false);
+        return;
+      }
 
-    const res = await settingsService.getSettingsWorkspaceData(orgId, user?.id);
-    if (res.ok && res.data) {
-      setWorkspaceData(res.data);
-    } else {
-      setError(res.error?.message || 'Unable to load gym settings.');
-    }
-    setIsLoading(false);
-  }, [orgId, isAuthorizedOwner, user?.id]);
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+
+      const res = await settingsService.getSettingsWorkspaceData(orgId, user?.id);
+      if (res.ok && res.data) {
+        setWorkspaceData(res.data);
+      } else {
+        setError(res.error?.message || 'Unable to load gym settings.');
+      }
+      if (!silent) {
+        setIsLoading(false);
+      }
+    },
+    [orgId, isAuthorizedOwner, user?.id]
+  );
 
   useEffect(() => {
-    void loadWorkspace();
+    void loadWorkspace(false);
   }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadWorkspace(true);
+    }
+  }, [liveSignal, loadWorkspace]);
 
   const refreshLogs = useCallback(async () => {
     if (!orgId || !isAuthorizedOwner) return;
@@ -197,7 +216,7 @@ export function SettingsPage({
       {isLoading ? (
         <LoadingState rows={6} />
       ) : error ? (
-        <ErrorState message={error} onRetry={loadWorkspace} />
+        <ErrorState message={error} onRetry={() => void loadWorkspace(false)} />
       ) : workspaceData ? (
         <div role="tabpanel">
           {activeTab === 'gym' ? (

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, Check, Menu, Moon, Sun, User } from 'lucide-react';
 import { useTheme } from '../../core/contexts/ThemeContext';
+import { useLocalTableSignal } from '../../hooks/useLocalLiveSignal';
 import { notificationService, type NotificationItem } from '../../modules/gym/services/notificationService';
+import { SyncIndicator } from '../sync/SyncIndicator';
 import { Button } from '../ui/Button';
 
 interface TopbarProps {
@@ -34,25 +36,33 @@ export function Topbar({
   const [unreadItems, setUnreadItems] = useState<NotificationItem[]>([]);
   const [isLoadingNotifs, setIsLoadingNotifs] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
+  const localNotificationsSignal = useLocalTableSignal(
+    ['notifications'],
+    isAuthenticated ? organizationId : null
+  );
 
-  const fetchUnreadNotifications = useCallback(async () => {
+  const fetchUnreadNotifications = useCallback(async (silent = false) => {
     if (!isAuthenticated || !organizationId) {
       setUnreadItems([]);
       return;
     }
-    setIsLoadingNotifs(true);
+    if (!silent) {
+      setIsLoadingNotifs(true);
+    }
     const res = await notificationService.listNotifications(organizationId, {
       unreadOnly: true,
     });
-    setIsLoadingNotifs(false);
+    if (!silent) {
+      setIsLoadingNotifs(false);
+    }
     if (res.ok && res.data) {
       setUnreadItems(res.data);
     }
   }, [isAuthenticated, organizationId]);
 
   useEffect(() => {
-    void fetchUnreadNotifications();
-  }, [fetchUnreadNotifications]);
+    void fetchUnreadNotifications(localNotificationsSignal > 0);
+  }, [fetchUnreadNotifications, localNotificationsSignal]);
 
   useEffect(() => {
     if (!isNotifOpen) return;
@@ -114,6 +124,11 @@ export function Topbar({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        <SyncIndicator
+          organizationId={organizationId}
+          isAuthenticated={isAuthenticated}
+        />
+
         <button
           type="button"
           onClick={toggleTheme}

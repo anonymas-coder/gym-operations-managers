@@ -8,6 +8,7 @@ import {
   StatusText,
 } from '../../../components/ui';
 import { formatCurrencyAmount, formatIsoDate } from '../../../core/utils/formatters';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import {
   paymentService,
   type PaymentReceiptData,
@@ -15,6 +16,7 @@ import {
 import {
   formatPaymentMethodLabel,
   formatPaymentStatusLabel,
+  isPaymentConfirmedSynced,
 } from '../utils/paymentCalculations';
 
 interface PaymentReceiptModalProps {
@@ -34,27 +36,45 @@ export function PaymentReceiptModal({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadReceipt = useCallback(async () => {
-    if (!isOpen || !organizationId || !paymentId) return;
-    setIsLoading(true);
-    setError(null);
-    const res = await paymentService.getReceiptDetails(organizationId, paymentId);
-    setIsLoading(false);
+  const liveSignal = useLocalTableSignal(
+    ['payments', 'memberships'],
+    isOpen ? organizationId : null
+  );
 
-    if (!res.ok || !res.data) {
-      setError(res.error?.message || 'Unable to load payment receipt.');
-      setReceipt(null);
-      return;
-    }
+  const loadReceipt = useCallback(
+    async (silent = false) => {
+      if (!isOpen || !organizationId || !paymentId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+      const res = await paymentService.getReceiptDetails(organizationId, paymentId);
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setReceipt(res.data);
-  }, [isOpen, organizationId, paymentId]);
+      if (!res.ok || !res.data) {
+        setError(res.error?.message || 'Unable to load payment receipt.');
+        setReceipt(null);
+        return;
+      }
+
+      setReceipt(res.data);
+    },
+    [isOpen, organizationId, paymentId]
+  );
 
   useEffect(() => {
     if (isOpen) {
-      void loadReceipt();
+      void loadReceipt(false);
     }
   }, [isOpen, loadReceipt]);
+
+  useEffect(() => {
+    if (isOpen && liveSignal > 0) {
+      void loadReceipt(true);
+    }
+  }, [isOpen, liveSignal, loadReceipt]);
 
   const handlePrint = () => {
     window.print();
@@ -92,7 +112,7 @@ export function PaymentReceiptModal({
       {isLoading ? (
         <LoadingState rows={5} />
       ) : error ? (
-        <ErrorState message={error} onRetry={loadReceipt} />
+        <ErrorState message={error} onRetry={() => void loadReceipt(false)} />
       ) : receipt ? (
         <div
           id="printable-payment-receipt"
@@ -157,6 +177,15 @@ export function PaymentReceiptModal({
               {receipt.payment.void_reason ? (
                 <p className="mt-0.5">Reason: {receipt.payment.void_reason}</p>
               ) : null}
+            </div>
+          ) : null}
+
+          {!isPaymentConfirmedSynced(receipt.payment) ? (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
+              <p className="font-semibold">PENDING SYNC — AWAITING CLOUD CONFIRMATION</p>
+              <p className="mt-0.5">
+                This payment was queued locally and will count toward confirmed revenue totals once synchronized with Supabase.
+              </p>
             </div>
           ) : null}
 

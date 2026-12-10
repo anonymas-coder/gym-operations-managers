@@ -12,6 +12,7 @@ import type {
 } from '../../../core/types/database';
 import type { ServiceResult } from '../../../core/types/platform';
 import { validateUuid } from '../../../core/validation/validators';
+import { createGymLocalRepository } from '../../../database/repositories/gymRepositories';
 import {
   categorizeExpiryAlerts,
   computeMembershipStatus,
@@ -20,9 +21,17 @@ import {
   getTodayIsoDate,
   parseIsoDateParts,
 } from '../utils/membershipCalculations';
-import { extractLocalIsoDate } from '../utils/paymentCalculations';
+import {
+  extractLocalIsoDate,
+  isPaymentConfirmedSynced,
+} from '../utils/paymentCalculations';
 import { normalizeOrganizationSettings } from '../utils/settingsCalculations';
 import { mapGymDatabaseError } from './errorMapper';
+import {
+  ensureHydratedTables,
+  resolveLocalContext,
+  type LocalServiceOptions,
+} from './localFirstHelper';
 import type { ChartDataPoint } from '../../../components/ui';
 
 export interface DashboardSummaryMetrics {
@@ -54,6 +63,7 @@ export interface DashboardRecentPayment {
   paymentMethod: string;
   paymentDate: string;
   paymentStatus: string;
+  localSyncStatus?: PaymentRecord['local_sync_status'];
 }
 
 export interface DashboardRecentAttendance {
@@ -168,7 +178,6 @@ export function computeDashboardDataFromRows(input: {
 
   const pendingPaymentsTotal = computeTotalOutstandingBalance(validBalances);
 
-  // Convert balance rows into MembershipRecord-compatible shape for expiry categorization
   const balanceAsMemberships = validBalances.map((b) => ({
     id: b.membership_id,
     member_id: b.member_id,
@@ -185,8 +194,13 @@ export function computeDashboardDataFromRows(input: {
     todayIso
   );
 
+  // Strict financial safeguard: only server-confirmed ('synced') completed, non-voided payments count as confirmed revenue
   for (const p of input.payments) {
-    if (p.payment_status === 'completed' && !p.voided_at) {
+    if (
+      p.payment_status === 'completed' &&
+      !p.voided_at &&
+      isPaymentConfirmedSynced(p)
+    ) {
       const pDate = extractLocalIsoDate(p.payment_date);
       if (pDate.startsWith(currentMonthPrefix)) {
         monthlyRevenue += Number(p.amount || 0);
@@ -240,7 +254,11 @@ export function computeDashboardDataFromRows(input: {
   }
 
   for (const p of input.payments) {
-    if (p.payment_status === 'completed' && !p.voided_at) {
+    if (
+      p.payment_status === 'completed' &&
+      !p.voided_at &&
+      isPaymentConfirmedSynced(p)
+    ) {
       const k = extractLocalIsoDate(p.payment_date).slice(0, 7);
       if (revenueTrendMap.has(k)) {
         revenueTrendMap.set(k, revenueTrendMap.get(k)! + Number(p.amount || 0));
@@ -262,7 +280,6 @@ export function computeDashboardDataFromRows(input: {
     }
   }
 
-  // Last 7 days attendance trend
   const last7Days: string[] = [];
   for (let i = 6; i >= 0; i--) {
     const d = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() - i);
@@ -279,19 +296,25 @@ export function computeDashboardDataFromRows(input: {
 
   const revenueTrend: ChartDataPoint[] = monthKeys.map((k) => {
     const [y, mo] = k.split('-');
-    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, { month: 'short' });
+    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, {
+      month: 'short',
+    });
     return { label, value: Number((revenueTrendMap.get(k) || 0).toFixed(2)) };
   });
 
   const expenseTrend: ChartDataPoint[] = monthKeys.map((k) => {
     const [y, mo] = k.split('-');
-    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, { month: 'short' });
+    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, {
+      month: 'short',
+    });
     return { label, value: Number((expenseTrendMap.get(k) || 0).toFixed(2)) };
   });
 
   const profitTrend: ChartDataPoint[] = monthKeys.map((k) => {
     const [y, mo] = k.split('-');
-    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, { month: 'short' });
+    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, {
+      month: 'short',
+    });
     const rev = revenueTrendMap.get(k) || 0;
     const exp = expenseTrendMap.get(k) || 0;
     return { label, value: Number((rev - exp).toFixed(2)) };
@@ -299,7 +322,9 @@ export function computeDashboardDataFromRows(input: {
 
   const membershipGrowth: ChartDataPoint[] = monthKeys.map((k) => {
     const [y, mo] = k.split('-');
-    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, { month: 'short' });
+    const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString(undefined, {
+      month: 'short',
+    });
     return { label, value: membershipGrowthMap.get(k) || 0 };
   });
 
@@ -308,21 +333,24 @@ export function computeDashboardDataFromRows(input: {
     value: attMap.get(d) || 0,
   }));
 
-  // Plan Distribution across currently active/upcoming non-cancelled memberships
   const planCountMap = new Map<string, number>();
   for (const p of input.plans) planCountMap.set(p.plan_name, 0);
   for (const b of validBalances) {
     const liveStatus = computeMembershipStatus(b, todayIso);
     if ((liveStatus === 'active' || liveStatus === 'upcoming') && b.plan_name_snapshot) {
-      planCountMap.set(b.plan_name_snapshot, (planCountMap.get(b.plan_name_snapshot) || 0) + 1);
+      planCountMap.set(
+        b.plan_name_snapshot,
+        (planCountMap.get(b.plan_name_snapshot) || 0) + 1
+      );
     }
   }
-  const planDistribution: ChartDataPoint[] = Array.from(planCountMap.entries()).map(([name, count]) => ({
-    label: name,
-    value: count,
-  }));
+  const planDistribution: ChartDataPoint[] = Array.from(planCountMap.entries()).map(
+    ([name, count]) => ({
+      label: name,
+      value: count,
+    })
+  );
 
-  // 3. Recent Activity Feeds
   const recentMembers: DashboardRecentMember[] = nonDeletedMembers.slice(0, 5).map((m) => {
     const memberBalances = balancesByMember.get(m.id) ?? [];
     const effectiveStatus = deriveMemberEffectiveStatus(m.status, memberBalances, todayIso);
@@ -343,6 +371,7 @@ export function computeDashboardDataFromRows(input: {
     paymentMethod: p.payment_method,
     paymentDate: extractLocalIsoDate(p.payment_date),
     paymentStatus: p.payment_status,
+    localSyncStatus: p.local_sync_status,
   }));
 
   const recentAttendance: DashboardRecentAttendance[] = input.attendance.slice(0, 5).map((a) => ({
@@ -397,7 +426,8 @@ export function computeDashboardDataFromRows(input: {
 }
 
 export function createDashboardService(
-  resolveClient: () => SupabaseClient | null = getSupabaseClient
+  resolveClient: () => SupabaseClient | null = getSupabaseClient,
+  serviceOptions?: LocalServiceOptions
 ) {
   function requireClient(
     organizationId: string
@@ -405,7 +435,10 @@ export function createDashboardService(
     const orgCheck = validateUuid(organizationId);
     if (!orgCheck.valid) {
       return {
-        error: errorResult('INVALID_ORGANIZATION', orgCheck.error || 'Invalid organization ID.'),
+        error: errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        ),
       };
     }
     const client = resolveClient();
@@ -422,9 +455,77 @@ export function createDashboardService(
 
   return {
     async getDashboardData(organizationId: string): Promise<ServiceResult<GymDashboardData>> {
+      const orgCheck = validateUuid(organizationId);
+      if (!orgCheck.valid) {
+        return errorResult(
+          'INVALID_ORGANIZATION',
+          orgCheck.error || 'Invalid organization ID.'
+        );
+      }
+
+      const { db, client } = resolveLocalContext(resolveClient, serviceOptions);
+
+      if (db) {
+        const hydrateErr = await ensureHydratedTables(db, client, organizationId, [
+          'gym_members',
+          'memberships',
+          'payments',
+          'attendance',
+          'expenses',
+          'membership_plans',
+          'organization_settings',
+        ]);
+        if (hydrateErr) return hydrateErr;
+
+        const repo = createGymLocalRepository(db);
+        const [members, balances, payments, attendance, expenses, plans, settingsRows] =
+          await Promise.all([
+            repo.listMembers(organizationId),
+            repo.listMembershipBalances(organizationId),
+            repo.listPayments(organizationId),
+            repo.listAttendance(organizationId),
+            repo.listExpenses(organizationId),
+            repo.listPlans(organizationId),
+            repo.listOrganizationSettings(organizationId),
+          ]);
+
+        const memberLookup = new Map<string, GymMemberRecord>();
+        for (const m of members) {
+          memberLookup.set(m.id, m);
+        }
+
+        const joinedPayments: PaymentWithMemberJoin[] = payments.map((p) => {
+          const m = memberLookup.get(p.member_id);
+          return {
+            ...p,
+            gym_members: m ? { full_name: m.full_name } : null,
+          };
+        });
+
+        const joinedAttendance: AttendanceWithMemberJoin[] = attendance.map((a) => {
+          const m = memberLookup.get(a.member_id);
+          return {
+            ...a,
+            gym_members: m ? { full_name: m.full_name, member_code: m.member_code } : null,
+          };
+        });
+
+        const data = computeDashboardDataFromRows({
+          members,
+          balances,
+          payments: joinedPayments,
+          attendance: joinedAttendance,
+          expenses,
+          plans,
+          settingsRows,
+        });
+
+        return okResult(data);
+      }
+
       const resolved = requireClient(organizationId);
       if ('error' in resolved) return resolved.error;
-      const { client } = resolved;
+      const directClient = resolved.client;
 
       const [
         membersRes,
@@ -435,36 +536,36 @@ export function createDashboardService(
         plansRes,
         settingsRes,
       ] = await Promise.all([
-        client
+        directClient
           .from('gym_members')
           .select('*')
           .eq('organization_id', organizationId)
           .is('deleted_at', null)
           .order('created_at', { ascending: false }),
-        client
+        directClient
           .from('membership_balances')
           .select('*')
           .eq('organization_id', organizationId),
-        client
+        directClient
           .from('payments')
           .select('*, gym_members(full_name)')
           .eq('organization_id', organizationId)
           .order('payment_date', { ascending: false }),
-        client
+        directClient
           .from('attendance')
           .select('*, gym_members(full_name, member_code)')
           .eq('organization_id', organizationId)
           .order('check_in_time', { ascending: false }),
-        client
+        directClient
           .from('expenses')
           .select('*')
           .eq('organization_id', organizationId)
           .order('expense_date', { ascending: false }),
-        client
+        directClient
           .from('membership_plans')
           .select('*')
           .eq('organization_id', organizationId),
-        client
+        directClient
           .from('organization_settings')
           .select('setting_key, setting_value')
           .eq('organization_id', organizationId),

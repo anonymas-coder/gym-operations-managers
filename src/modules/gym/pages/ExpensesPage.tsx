@@ -35,6 +35,7 @@ import {
 } from '../utils/expenseCalculations';
 import { ExpenseFormDialog } from '../components/ExpenseFormDialog';
 import { ExpenseReceiptModal } from '../components/ExpenseReceiptModal';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 
 export function ExpensesPage() {
   const { activeOrganization } = useAuth();
@@ -59,27 +60,45 @@ export function ExpensesPage() {
   const [deletingExpenseId, setDeletingExpenseId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const loadExpenses = useCallback(async () => {
-    if (!orgId) return;
-    setIsLoading(true);
-    setError(null);
+  const liveSignal = useLocalTableSignal(
+    ['expenses', 'trainer_salary_payments'],
+    orgId
+  );
 
-    const res = await expenseService.listExpenses(orgId, {
-      category: categoryFilter,
-      search: searchQuery,
-    });
+  const loadExpenses = useCallback(
+    async (silent = false) => {
+      if (!orgId) return;
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
 
-    if (res.ok && res.data) {
-      setExpenses(res.data);
-    } else {
-      setError(res.error?.message || 'Failed to load expenses list.');
-    }
-    setIsLoading(false);
-  }, [orgId, categoryFilter, searchQuery]);
+      const res = await expenseService.listExpenses(orgId, {
+        category: categoryFilter,
+        search: searchQuery,
+      });
+
+      if (res.ok && res.data) {
+        setExpenses(res.data);
+      } else {
+        setError(res.error?.message || 'Failed to load expenses list.');
+      }
+      if (!silent) {
+        setIsLoading(false);
+      }
+    },
+    [orgId, categoryFilter, searchQuery]
+  );
 
   useEffect(() => {
-    loadExpenses();
+    void loadExpenses(false);
   }, [loadExpenses]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadExpenses(true);
+    }
+  }, [liveSignal, loadExpenses]);
 
   // Metrics
   const metrics = useMemo(() => computeExpenseMetrics(expenses), [expenses]);

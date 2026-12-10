@@ -54,7 +54,18 @@ export type NotificationType =
   | 'system'
   | 'general';
 
-export interface OrganizationRecord {
+export type LocalSyncStatus = 'synced' | 'pending' | 'failed' | 'conflict';
+
+export interface SyncableRecordMetadata {
+  version?: number;
+  updated_at?: string;
+  deleted_at?: string | null;
+  created_by_device?: string | null;
+  local_sync_status?: LocalSyncStatus;
+  local_sync_error?: string | null;
+}
+
+export interface OrganizationRecord extends SyncableRecordMetadata {
   id: string;
   name: string;
   slug: string | null;
@@ -87,7 +98,7 @@ export interface OrganizationMembershipRecord {
   organization?: OrganizationRecord;
 }
 
-export interface OrganizationSettingRecord {
+export interface OrganizationSettingRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   setting_key: string;
@@ -95,7 +106,7 @@ export interface OrganizationSettingRecord {
   updated_at: string;
 }
 
-export interface GymMemberRecord {
+export interface GymMemberRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   member_code: string | null;
@@ -115,7 +126,7 @@ export interface GymMemberRecord {
   deleted_at: string | null;
 }
 
-export interface MembershipPlanRecord {
+export interface MembershipPlanRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   plan_name: string;
@@ -127,7 +138,7 @@ export interface MembershipPlanRecord {
   updated_at: string;
 }
 
-export interface MembershipRecord {
+export interface MembershipRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   member_id: string;
@@ -145,7 +156,7 @@ export interface MembershipRecord {
   updated_at: string;
 }
 
-export interface PaymentRecord {
+export interface PaymentRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   member_id: string;
@@ -165,7 +176,7 @@ export interface PaymentRecord {
   created_by: string | null;
 }
 
-export interface AttendanceRecord {
+export interface AttendanceRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   member_id: string;
@@ -180,7 +191,7 @@ export interface AttendanceRecord {
   created_by: string | null;
 }
 
-export interface TrainerRecord {
+export interface TrainerRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   full_name: string;
@@ -197,15 +208,16 @@ export interface TrainerRecord {
   updated_at: string;
 }
 
-export interface TrainerMemberAssignmentRecord {
+export interface TrainerMemberAssignmentRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   trainer_id: string;
   member_id: string;
   assigned_at: string;
+  created_at?: string;
 }
 
-export interface TrainerAttendanceRecord {
+export interface TrainerAttendanceRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   trainer_id: string;
@@ -216,7 +228,7 @@ export interface TrainerAttendanceRecord {
   created_at: string;
 }
 
-export interface TrainerSalaryPaymentRecord {
+export interface TrainerSalaryPaymentRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   trainer_id: string;
@@ -228,7 +240,7 @@ export interface TrainerSalaryPaymentRecord {
   created_at: string;
 }
 
-export interface ExpenseRecord {
+export interface ExpenseRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   category: ExpenseCategory;
@@ -243,7 +255,7 @@ export interface ExpenseRecord {
   updated_at: string;
 }
 
-export interface NotificationRecord {
+export interface NotificationRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   notification_type: NotificationType;
@@ -254,7 +266,7 @@ export interface NotificationRecord {
   created_at: string;
 }
 
-export interface ActivityLogRecord {
+export interface ActivityLogRecord extends SyncableRecordMetadata {
   id: string;
   organization_id: string;
   user_id: string | null;
@@ -283,6 +295,7 @@ export interface MembershipBalanceRecord {
   paid_amount: number;
   remaining_balance: number;
   payment_state: PaymentState;
+  pending_local_amount?: number;
 }
 
 export interface GymDashboardMetrics {

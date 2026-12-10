@@ -37,6 +37,7 @@ import type {
 import { formatCurrencyAmount, formatIsoDate } from '../../../core/utils/formatters';
 import { MembershipFormDialog } from '../components/MembershipFormDialog';
 import { PlanFormDialog } from '../components/PlanFormDialog';
+import { useLocalTableSignal } from '../../../hooks/useLocalLiveSignal';
 import { memberService } from '../services/memberService';
 import {
   membershipService,
@@ -124,46 +125,70 @@ export function MembershipsPage() {
   const [alertSettingsError, setAlertSettingsError] = useState<string | null>(null);
   const [isSavingAlertSettings, setIsSavingAlertSettings] = useState(false);
 
-  const loadData = useCallback(async () => {
-    if (!organizationId) {
-      setIsLoading(false);
-      return;
-    }
+  const liveSignal = useLocalTableSignal(
+    [
+      'membership_plans',
+      'memberships',
+      'gym_members',
+      'payments',
+      'organization_settings',
+    ],
+    organizationId
+  );
 
-    setIsLoading(true);
-    setLoadError(null);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!organizationId) {
+        setIsLoading(false);
+        return;
+      }
 
-    const [plansRes, membershipsRes, membersRes, alertCfgRes] = await Promise.all([
-      membershipService.listPlans(organizationId),
-      membershipService.listMemberships(organizationId),
-      memberService.listMembers(organizationId),
-      membershipService.getExpiryAlertConfig(organizationId),
-    ]);
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setLoadError(null);
 
-    setIsLoading(false);
+      const [plansRes, membershipsRes, membersRes, alertCfgRes] = await Promise.all([
+        membershipService.listPlans(organizationId),
+        membershipService.listMemberships(organizationId),
+        memberService.listMembers(organizationId),
+        membershipService.getExpiryAlertConfig(organizationId),
+      ]);
 
-    if (!plansRes.ok || !plansRes.data) {
-      setLoadError(plansRes.error?.message || 'Unable to load membership plans.');
-      return;
-    }
-    if (!membershipsRes.ok || !membershipsRes.data) {
-      setLoadError(membershipsRes.error?.message || 'Unable to load memberships.');
-      return;
-    }
+      if (!silent) {
+        setIsLoading(false);
+      }
 
-    setPlans(plansRes.data);
-    setMemberships(membershipsRes.data);
-    if (membersRes.ok && membersRes.data) {
-      setMembers(membersRes.data.map((item) => item.member));
-    }
-    if (alertCfgRes.ok && alertCfgRes.data) {
-      setAlertConfig(alertCfgRes.data);
-    }
-  }, [organizationId]);
+      if (!plansRes.ok || !plansRes.data) {
+        setLoadError(plansRes.error?.message || 'Unable to load membership plans.');
+        return;
+      }
+      if (!membershipsRes.ok || !membershipsRes.data) {
+        setLoadError(membershipsRes.error?.message || 'Unable to load memberships.');
+        return;
+      }
+
+      setPlans(plansRes.data);
+      setMemberships(membershipsRes.data);
+      if (membersRes.ok && membersRes.data) {
+        setMembers(membersRes.data.map((item) => item.member));
+      }
+      if (alertCfgRes.ok && alertCfgRes.data) {
+        setAlertConfig(alertCfgRes.data);
+      }
+    },
+    [organizationId]
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (liveSignal > 0) {
+      void loadData(true);
+    }
+  }, [liveSignal, loadData]);
 
   const planEnrollmentCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -813,7 +838,7 @@ export function MembershipsPage() {
             getRowKey={(p) => p.id}
             isLoading={isLoading}
             error={loadError}
-            onRetry={loadData}
+            onRetry={() => void loadData(false)}
             searchPlaceholder="Search plans by name or description..."
             searchFilter={(p, q) =>
               p.plan_name.toLowerCase().includes(q) ||

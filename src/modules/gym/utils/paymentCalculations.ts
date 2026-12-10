@@ -1,4 +1,5 @@
 import type {
+  LocalSyncStatus,
   MembershipBalanceRecord,
   PaymentMethod,
   PaymentRecord,
@@ -6,6 +7,13 @@ import type {
   PaymentStatus,
 } from '../../../core/types/database';
 import { getTodayIsoDate } from './membershipCalculations';
+
+export function isPaymentConfirmedSynced(
+  payment: { local_sync_status?: LocalSyncStatus } | null | undefined
+): boolean {
+  if (!payment) return false;
+  return !payment.local_sync_status || payment.local_sync_status === 'synced';
+}
 
 export interface ReceiptBalanceBreakdown {
   totalFee: number;
@@ -98,7 +106,10 @@ export function calculateReceiptBalances(
   totalFee: number,
   discount: number,
   membershipPayments: Array<
-    Pick<PaymentRecord, 'id' | 'amount' | 'payment_status' | 'payment_date' | 'created_at'>
+    Pick<
+      PaymentRecord,
+      'id' | 'amount' | 'payment_status' | 'payment_date' | 'created_at' | 'local_sync_status'
+    >
   >,
   targetPaymentId: string
 ): ReceiptBalanceBreakdown {
@@ -123,14 +134,16 @@ export function calculateReceiptBalances(
     if (entry.id === targetPaymentId) {
       break;
     }
-    if (entry.payment_status === 'completed') {
+    if (entry.payment_status === 'completed' && isPaymentConfirmedSynced(entry)) {
       previousPaid = roundCurrency(previousPaid + Number(entry.amount || 0));
     }
   }
 
   const previousBalance = calculateRemainingBalance(netFee, previousPaid);
   const targetAmount = target ? roundCurrency(Math.max(0, Number(target.amount) || 0)) : 0;
-  const countsAsReceived = target ? isIncomeGeneratingStatus(target.payment_status) : false;
+  const countsAsReceived = target
+    ? isIncomeGeneratingStatus(target.payment_status) && isPaymentConfirmedSynced(target)
+    : false;
 
   const amountReceived = countsAsReceived ? targetAmount : 0;
   const cumulativePaid = roundCurrency(previousPaid + amountReceived);
@@ -149,7 +162,9 @@ export function calculateReceiptBalances(
 }
 
 export function computeFinancialSummary(
-  payments: Array<Pick<PaymentRecord, 'amount' | 'payment_date' | 'payment_status'>>,
+  payments: Array<
+    Pick<PaymentRecord, 'amount' | 'payment_date' | 'payment_status' | 'local_sync_status'>
+  >,
   balances: Array<Pick<MembershipBalanceRecord, 'status' | 'remaining_balance' | 'payment_state'>>,
   todayIso = getTodayIsoDate(),
   dateFrom?: string,
@@ -162,7 +177,7 @@ export function computeFinancialSummary(
   let collectedFiltered = 0;
 
   for (const payment of payments) {
-    if (!isIncomeGeneratingStatus(payment.payment_status)) {
+    if (!isIncomeGeneratingStatus(payment.payment_status) || !isPaymentConfirmedSynced(payment)) {
       continue;
     }
     const amount = Number(payment.amount || 0);
