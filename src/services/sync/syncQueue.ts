@@ -22,6 +22,7 @@ export interface EnqueueMutationInput {
   pending_blob_kind?: PendingBlobKind | null;
   pending_blob_name?: string | null;
   pending_blob_mime?: string | null;
+  clear_pending_blob?: boolean;
 }
 
 const IMMUTABLE_OR_EVENT_TABLES = new Set<SyncEntityTable>([
@@ -62,20 +63,31 @@ export async function enqueueMutation(
       existingPending &&
       (existingPending.operation === 'INSERT' || existingPending.operation === 'UPDATE')
     ) {
+      const shouldClearBlob = Boolean(input.clear_pending_blob);
+      const nextPayload = {
+        ...existingPending.payload,
+        ...input.payload,
+      };
+      if (input.pending_blob && 'logo_url' in nextPayload && nextPayload.logo_url === null) {
+        delete nextPayload.logo_url;
+      }
+
       const merged: SyncQueueItem = {
         ...existingPending,
-        payload: {
-          ...existingPending.payload,
-          ...input.payload,
-        },
+        payload: nextPayload,
         base_version: existingPending.base_version ?? input.base_version ?? null,
-        pending_blob: input.pending_blob ?? existingPending.pending_blob ?? null,
-        pending_blob_kind:
-          input.pending_blob_kind ?? existingPending.pending_blob_kind ?? null,
-        pending_blob_name:
-          input.pending_blob_name ?? existingPending.pending_blob_name ?? null,
-        pending_blob_mime:
-          input.pending_blob_mime ?? existingPending.pending_blob_mime ?? null,
+        pending_blob: shouldClearBlob
+          ? null
+          : (input.pending_blob ?? existingPending.pending_blob ?? null),
+        pending_blob_kind: shouldClearBlob
+          ? null
+          : (input.pending_blob_kind ?? existingPending.pending_blob_kind ?? null),
+        pending_blob_name: shouldClearBlob
+          ? null
+          : (input.pending_blob_name ?? existingPending.pending_blob_name ?? null),
+        pending_blob_mime: shouldClearBlob
+          ? null
+          : (input.pending_blob_mime ?? existingPending.pending_blob_mime ?? null),
         updated_at: nowIso,
       };
       await db.sync_queue.put(merged);
@@ -152,7 +164,13 @@ export async function hasUnpushedMutationForRecord(
   const match = await db.sync_queue
     .where('[organization_id+table_name+record_id]')
     .equals([organizationId, tableName, recordId])
-    .filter((q) => q.status === 'pending' || q.status === 'processing' || q.status === 'conflict')
+    .filter(
+      (q) =>
+        q.status === 'pending' ||
+        q.status === 'processing' ||
+        q.status === 'failed' ||
+        q.status === 'conflict'
+    )
     .first();
   return Boolean(match);
 }
@@ -193,7 +211,7 @@ export async function markQueueItemFailed(
   db: AtlasGymLocalDB,
   queueItem: SyncQueueItem,
   errorMessage: string,
-  options?: { permanent?: boolean }
+  options?: { permanent?: boolean; errorCode?: string | null; errorDetails?: string | null }
 ): Promise<void> {
   const nextRetryCount = queueItem.retry_count + 1;
   const backoffSeconds = Math.min(300, Math.pow(2, Math.min(nextRetryCount, 8)) * 2);
@@ -211,6 +229,8 @@ export async function markQueueItemFailed(
         status: 'failed',
         retry_count: nextRetryCount,
         last_error: errorMessage,
+        last_error_code: options?.errorCode ?? null,
+        last_error_details: options?.errorDetails ?? null,
         updated_at: nowIso,
         next_retry_at: nextRetryAt,
       });

@@ -304,7 +304,15 @@ export function createSettingsService(
 
       if (db) {
         const repo = createGymLocalRepository(db);
-        const existingOrg = await repo.getOrganization(organizationId);
+        let existingOrg = await repo.getOrganization(organizationId);
+        if (!existingOrg) {
+          const hydrateErr = await ensureHydratedTables(db, client, organizationId, [
+            'organizations',
+            'organization_settings',
+          ]);
+          if (hydrateErr) return hydrateErr;
+          existingOrg = await repo.getOrganization(organizationId);
+        }
         if (!existingOrg) {
           return errorResult('NOT_FOUND', 'Organization record not found.');
         }
@@ -397,6 +405,7 @@ export function createSettingsService(
               pending_blob_kind: logoOptions?.logoFile ? 'organization_logo' : null,
               pending_blob_name: logoOptions?.logoFile?.name ?? null,
               pending_blob_mime: logoOptions?.logoFile?.type ?? null,
+              clear_pending_blob: Boolean(logoOptions?.removeLogo),
             });
 
             await enqueueMutation(db, {

@@ -215,7 +215,11 @@ export async function pushAndInspectMutationOutcome(input: {
     return {
       syncedNow: false,
       offlineQueued: false,
-      error: errorResult('SYNC_REJECTED', errMsg),
+      error: errorResult(
+        failedQueueItem.last_error_code || 'SYNC_REJECTED',
+        errMsg,
+        failedQueueItem.last_error_details ?? undefined
+      ),
     };
   }
 

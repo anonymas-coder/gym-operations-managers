@@ -87,6 +87,8 @@ export interface SyncQueueItem {
   status: 'pending' | 'processing' | 'failed' | 'conflict';
   retry_count: number;
   last_error: string | null;
+  last_error_code?: string | null;
+  last_error_details?: string | null;
   created_by_device: string;
   created_at: string;
   updated_at: string;

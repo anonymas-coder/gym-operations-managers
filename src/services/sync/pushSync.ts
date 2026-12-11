@@ -57,7 +57,14 @@ function isMissingFunctionSignatureError(err: unknown): boolean {
   return e.code === 'PGRST202' || msg.includes('could not find the function');
 }
 
-function stripLocalOnlyFields(payload: Record<string, unknown>): Record<string, unknown> {
+const TABLES_WITHOUT_CREATED_BY_DEVICE = new Set<SyncEntityTable>([
+  'organizations',
+]);
+
+function stripLocalOnlyFields(
+  payload: Record<string, unknown>,
+  tableName?: SyncEntityTable
+): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
     if (
@@ -66,6 +73,9 @@ function stripLocalOnlyFields(payload: Record<string, unknown>): Record<string, 
       k === 'version' ||
       k === 'updated_at'
     ) {
+      continue;
+    }
+    if (tableName === 'organizations' && (k === 'created_by_device' || k === 'organization_id')) {
       continue;
     }
     clean[k] = v;
@@ -149,11 +159,18 @@ async function callRpcWithLegacyFallback(
   return first;
 }
 
+interface QueueExecutionOutcome {
+  status: 'completed' | 'conflict' | 'failed';
+  errorMessage?: string;
+  errorCode?: string | null;
+  errorDetails?: string | null;
+}
+
 async function executeRpcQueueItem(
   db: AtlasGymLocalDB,
   client: SupabaseClient,
   item: SyncQueueItem
-): Promise<{ status: 'completed' | 'conflict' | 'failed'; errorMessage?: string }> {
+): Promise<QueueExecutionOutcome> {
   const rpcName = item.rpc_name;
   const args = item.payload as Record<string, unknown>;
 
@@ -175,7 +192,12 @@ async function executeRpcQueueItem(
         throw res.error;
       }
       const mapped = mapGymDatabaseError(res.error, 'Failed to sync membership record.');
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
 
     const serverId = String(res.data);
@@ -252,7 +274,12 @@ async function executeRpcQueueItem(
     if (res.error) {
       if (isTransientNetworkFailure(res.error)) throw res.error;
       const mapped = mapGymDatabaseError(res.error, 'Failed to sync payment void.');
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
     const canonical = await fetchCanonicalRow(
       client,
@@ -293,7 +320,12 @@ async function executeRpcQueueItem(
         await markQueueItemFailed(db, item, mapped.message, { permanent: true });
         return { status: 'conflict', errorMessage: mapped.message };
       }
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
 
     const serverId = String(res.data);
@@ -317,7 +349,12 @@ async function executeRpcQueueItem(
     if (res.error) {
       if (isTransientNetworkFailure(res.error)) throw res.error;
       const mapped = mapGymDatabaseError(res.error, 'Failed to sync check-out.');
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
     const canonical = await fetchCanonicalRow(
       client,
@@ -346,7 +383,12 @@ async function executeRpcQueueItem(
     if (res.error || !res.data) {
       if (isTransientNetworkFailure(res.error)) throw res.error;
       const mapped = mapGymDatabaseError(res.error, 'Failed to sync salary payment.');
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
 
     const serverSalaryId = String(res.data);
@@ -397,7 +439,12 @@ async function executeRpcQueueItem(
     if (res.error) {
       if (isTransientNetworkFailure(res.error)) throw res.error;
       const mapped = mapGymDatabaseError(res.error, `Failed to execute ${rpcName}.`);
-      return { status: 'failed', errorMessage: mapped.message };
+      return {
+        status: 'failed',
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
+      };
     }
 
     if (rpcName === 'soft_delete_gym_member' || rpcName === 'cancel_membership') {
@@ -445,8 +492,8 @@ async function executeCrudQueueItem(
   db: AtlasGymLocalDB,
   client: SupabaseClient,
   item: SyncQueueItem
-): Promise<{ status: 'completed' | 'conflict' | 'failed'; errorMessage?: string }> {
-  const payload = stripLocalOnlyFields(item.payload);
+): Promise<QueueExecutionOutcome> {
+  const payload = stripLocalOnlyFields(item.payload, item.table_name);
 
   // Upload any deferred offline blob before persisting table record
   const blobResult = await uploadPendingBlobIfPresent(client, item);
@@ -472,9 +519,12 @@ async function executeCrudQueueItem(
         .single();
       if (error) {
         if (isTransientNetworkFailure(error)) throw error;
+        const mapped = mapGymDatabaseError(error, 'Failed to sync setting.');
         return {
           status: 'failed',
-          errorMessage: mapGymDatabaseError(error, 'Failed to sync setting.').message,
+          errorCode: mapped.code,
+          errorMessage: mapped.message,
+          errorDetails: mapped.details ?? null,
         };
       }
       if (data && data.id !== item.record_id) {
@@ -484,13 +534,16 @@ async function executeCrudQueueItem(
       return { status: 'completed' };
     }
 
-    const insertRow = {
+    const insertRow: Record<string, unknown> = {
       ...payload,
       id: item.record_id,
-      organization_id:
-        item.table_name === 'organizations' ? undefined : item.organization_id,
-      created_by_device: item.created_by_device,
     };
+    if (item.table_name !== 'organizations') {
+      insertRow.organization_id = item.organization_id;
+    }
+    if (!TABLES_WITHOUT_CREATED_BY_DEVICE.has(item.table_name)) {
+      insertRow.created_by_device = item.created_by_device;
+    }
 
     const { data, error } = await client
       .from(item.table_name)
@@ -500,12 +553,15 @@ async function executeCrudQueueItem(
 
     if (error) {
       if (isTransientNetworkFailure(error)) throw error;
+      const mapped = mapGymDatabaseError(
+        error,
+        `Failed to sync ${item.table_name} insert.`
+      );
       return {
         status: 'failed',
-        errorMessage: mapGymDatabaseError(
-          error,
-          `Failed to sync ${item.table_name} insert.`
-        ).message,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
       };
     }
 
@@ -544,12 +600,16 @@ async function executeCrudQueueItem(
       }
     }
 
+    const updatePayload: Record<string, unknown> = {
+      ...payload,
+    };
+    if (!TABLES_WITHOUT_CREATED_BY_DEVICE.has(item.table_name)) {
+      updatePayload.created_by_device = item.created_by_device;
+    }
+
     const updateQuery = client
       .from(item.table_name)
-      .update({
-        ...payload,
-        created_by_device: item.created_by_device,
-      })
+      .update(updatePayload)
       .eq('id', item.record_id);
 
     const scopedUpdate =
@@ -561,12 +621,15 @@ async function executeCrudQueueItem(
 
     if (error) {
       if (isTransientNetworkFailure(error)) throw error;
+      const mapped = mapGymDatabaseError(
+        error,
+        `Failed to sync ${item.table_name} update.`
+      );
       return {
         status: 'failed',
-        errorMessage: mapGymDatabaseError(
-          error,
-          `Failed to sync ${item.table_name} update.`
-        ).message,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
       };
     }
 
@@ -584,12 +647,15 @@ async function executeCrudQueueItem(
     const { error } = await scopedDelete;
     if (error) {
       if (isTransientNetworkFailure(error)) throw error;
+      const mapped = mapGymDatabaseError(
+        error,
+        `Failed to sync ${item.table_name} delete.`
+      );
       return {
         status: 'failed',
-        errorMessage: mapGymDatabaseError(
-          error,
-          `Failed to sync ${item.table_name} delete.`
-        ).message,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+        errorDetails: mapped.details ?? null,
       };
     }
 
@@ -651,7 +717,10 @@ export async function runPushSync(
         if (outcome.errorMessage) summary.errors.push(outcome.errorMessage);
       } else {
         const msg = outcome.errorMessage || 'Synchronization failed.';
-        await markQueueItemFailed(db, item, msg);
+        await markQueueItemFailed(db, item, msg, {
+          errorCode: outcome.errorCode ?? null,
+          errorDetails: outcome.errorDetails ?? null,
+        });
         summary.failedCount += 1;
         summary.errors.push(msg);
       }

@@ -1,6 +1,44 @@
 import type { PostgrestError } from '@supabase/supabase-js';
 import type { ServiceError } from '../../../core/types/platform';
 
+function formatOriginalDiagnostics(
+  pgErr: Partial<PostgrestError> & { message?: string; details?: string; hint?: string },
+  rawMessage: string
+): string {
+  const parts: string[] = [];
+  if (pgErr.code) parts.push(`code=${pgErr.code}`);
+  if (rawMessage) parts.push(`message=${rawMessage}`);
+  if (pgErr.details) parts.push(`details=${pgErr.details}`);
+  if (pgErr.hint) parts.push(`hint=${pgErr.hint}`);
+  return parts.join(' | ') || rawMessage;
+}
+
+function extractPgrst204ColumnAndTable(
+  rawMessage: string
+): { column: string; table: string } | null {
+  const schemaCacheMatch = rawMessage.match(
+    /could not find the ['"]([^'"]+)['"] column of ['"]([^'"]+)['"]/i
+  );
+  if (schemaCacheMatch) {
+    return {
+      column: schemaCacheMatch[1],
+      table: schemaCacheMatch[2],
+    };
+  }
+
+  const relationMatch = rawMessage.match(
+    /column ['"]?([^'"\s]+)['"]? of relation ['"]?([^'"\s]+)['"]?/i
+  );
+  if (relationMatch) {
+    return {
+      column: relationMatch[1],
+      table: relationMatch[2],
+    };
+  }
+
+  return null;
+}
+
 export function mapGymDatabaseError(
   error: PostgrestError | Error | unknown,
   fallbackMessage = 'A database operation failed.'
@@ -14,15 +52,31 @@ export function mapGymDatabaseError(
 
   const pgErr = error as Partial<PostgrestError> & { message?: string; details?: string; hint?: string };
   const rawMessage = pgErr.message || fallbackMessage;
-  const rawDetails = pgErr.details || pgErr.hint || '';
+  const rawDetails = [pgErr.details, pgErr.hint].filter(Boolean).join(' ').trim();
   const combined = `${rawMessage} ${rawDetails}`.toLowerCase();
   const code = pgErr.code || 'DATABASE_ERROR';
+  const fullDiagnostics = formatOriginalDiagnostics(pgErr, rawMessage);
+
+  if (
+    code === 'PGRST204' ||
+    (combined.includes('could not find the') && combined.includes('column'))
+  ) {
+    const extracted = extractPgrst204ColumnAndTable(rawMessage);
+    const message = extracted
+      ? `Column '${extracted.column}' does not exist on table '${extracted.table}' in Supabase (PGRST204): ${rawMessage}`
+      : `Column mismatch error in Supabase (PGRST204): ${rawMessage}`;
+    return {
+      code: 'PGRST204',
+      message,
+      details: fullDiagnostics,
+    };
+  }
 
   if (code === 'PGRST205' || combined.includes('could not find the table') || combined.includes('relation') && combined.includes('does not exist')) {
     return {
       code: 'MISSING_TABLE',
       message: `Database table or relation missing in Supabase: ${rawMessage}`,
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
@@ -30,7 +84,7 @@ export function mapGymDatabaseError(
     return {
       code: 'MISSING_FUNCTION',
       message: `Database RPC function missing or parameter mismatch in Supabase: ${rawMessage}`,
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
@@ -38,7 +92,7 @@ export function mapGymDatabaseError(
     return {
       code: 'MISSING_RELATION',
       message: `PostgreSQL table relation does not exist: ${rawMessage}`,
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
@@ -46,7 +100,7 @@ export function mapGymDatabaseError(
     return {
       code: 'SCHEMA_CACHE_OUTDATED',
       message: 'Supabase API schema cache is refreshing. Please wait a moment and retry.',
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
@@ -110,7 +164,7 @@ export function mapGymDatabaseError(
     return {
       code: 'UNAUTHORIZED',
       message: 'You do not have permission to access or modify this organization record or RLS policy rejected the query.',
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
@@ -118,13 +172,13 @@ export function mapGymDatabaseError(
     return {
       code: 'FOREIGN_KEY_ERROR',
       message: 'Referenced record was not found or belongs to another organization.',
-      details: rawMessage,
+      details: fullDiagnostics,
     };
   }
 
   return {
     code,
     message: rawMessage,
-    details: rawDetails || undefined,
+    details: fullDiagnostics || undefined,
   };
 }
