@@ -4,6 +4,7 @@ import { useTheme } from '../../core/contexts/ThemeContext';
 import { useLocalTableSignal } from '../../hooks/useLocalLiveSignal';
 import { notificationService, type NotificationItem } from '../../modules/gym/services/notificationService';
 import { SyncIndicator } from '../sync/SyncIndicator';
+import { InstallPwaBanner } from '../pwa/InstallPwaBanner';
 import { Button } from '../ui/Button';
 
 interface TopbarProps {
@@ -128,6 +129,8 @@ export function Topbar({
           organizationId={organizationId}
           isAuthenticated={isAuthenticated}
         />
+
+        <InstallPwaBanner />
 
         <button
           type="button"

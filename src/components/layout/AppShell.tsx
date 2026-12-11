@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { NavigationItem } from '../../core/types/platform';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { MobileBottomNav } from './MobileBottomNav';
 
 interface AppShellProps {
   navigation: NavigationItem[];
@@ -65,10 +66,16 @@ export function AppShell({
           onOpenSettings={() => onSelectNav('settings')}
         />
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-6 max-w-[1440px] w-full mx-auto">
           {children}
         </main>
       </div>
+
+      <MobileBottomNav
+        activeNavId={activeNavId}
+        onSelectNav={onSelectNav}
+        navigation={navigation}
+      />
     </div>
   );
 }
