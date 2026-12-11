@@ -12,25 +12,40 @@ export function mapGymDatabaseError(
     };
   }
 
-  const pgErr = error as Partial<PostgrestError> & { message?: string };
+  const pgErr = error as Partial<PostgrestError> & { message?: string; details?: string; hint?: string };
   const rawMessage = pgErr.message || fallbackMessage;
   const rawDetails = pgErr.details || pgErr.hint || '';
   const combined = `${rawMessage} ${rawDetails}`.toLowerCase();
   const code = pgErr.code || 'DATABASE_ERROR';
 
-  if (
-    code === 'PGRST205' ||
-    code === 'PGRST202' ||
-    code === '42P01' ||
-    code === '42883' ||
-    combined.includes('could not find the table') ||
-    combined.includes('could not find the function') ||
-    combined.includes('schema cache')
-  ) {
+  if (code === 'PGRST205' || combined.includes('could not find the table') || combined.includes('relation') && combined.includes('does not exist')) {
     return {
-      code: 'SCHEMA_NOT_DEPLOYED',
-      message:
-        'Database tables or functions are not deployed in Supabase yet. Run supabase/complete_setup.sql (or migrations 0001 through 0010) in your Supabase SQL Editor.',
+      code: 'MISSING_TABLE',
+      message: `Database table or relation missing in Supabase: ${rawMessage}`,
+      details: rawMessage,
+    };
+  }
+
+  if (code === 'PGRST202' || code === '42883' || combined.includes('could not find the function') || combined.includes('function') && combined.includes('does not exist')) {
+    return {
+      code: 'MISSING_FUNCTION',
+      message: `Database RPC function missing or parameter mismatch in Supabase: ${rawMessage}`,
+      details: rawMessage,
+    };
+  }
+
+  if (code === '42P01') {
+    return {
+      code: 'MISSING_RELATION',
+      message: `PostgreSQL table relation does not exist: ${rawMessage}`,
+      details: rawMessage,
+    };
+  }
+
+  if (combined.includes('schema cache')) {
+    return {
+      code: 'SCHEMA_CACHE_OUTDATED',
+      message: 'Supabase API schema cache is refreshing. Please wait a moment and retry.',
       details: rawMessage,
     };
   }
@@ -94,7 +109,7 @@ export function mapGymDatabaseError(
   if (code === '42501' || combined.includes('row-level security')) {
     return {
       code: 'UNAUTHORIZED',
-      message: 'You do not have permission to access or modify this organization record.',
+      message: 'You do not have permission to access or modify this organization record or RLS policy rejected the query.',
       details: rawMessage,
     };
   }

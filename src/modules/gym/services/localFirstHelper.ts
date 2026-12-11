@@ -12,6 +12,7 @@ import {
   getQueueAndConflictStats,
 } from '../../../services/sync/syncQueue';
 import { syncStatusStore } from '../../../services/sync/syncStatus';
+import { mapGymDatabaseError } from './errorMapper';
 
 export interface LocalServiceOptions {
   db?: AtlasGymLocalDB | null;
@@ -134,15 +135,8 @@ export async function ensureHydratedTables(
       });
 
       if (pullRes.errors.length > 0 && pullRes.tablesSynced === 0) {
-        // Check if schema isn't deployed yet
-        const joined = pullRes.errors.join(' ').toLowerCase();
-        if (joined.includes('schema cache') || joined.includes('could not find the table')) {
-          return errorResult(
-            'SCHEMA_NOT_DEPLOYED',
-            'Database tables or functions are not deployed in Supabase yet. Run supabase/complete_setup.sql (or migrations 0001 through 0010) in your Supabase SQL Editor.',
-            pullRes.errors[0]
-          );
-        }
+        const mapped = mapGymDatabaseError({ message: pullRes.errors[0] });
+        return errorResult(mapped.code, mapped.message, pullRes.errors[0]);
       }
       return null;
     } finally {

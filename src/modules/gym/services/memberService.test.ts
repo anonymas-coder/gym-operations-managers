@@ -115,8 +115,8 @@ test('listMembers translates PGRST205 schema cache error into actionable migrati
   const res = await service.listMembers(ORG_ID);
 
   assert.equal(res.ok, false);
-  assert.equal(res.error?.code, 'SCHEMA_NOT_DEPLOYED');
-  assert.match(res.error?.message || '', /0001 through (000\d+|0010)|complete_setup\.sql/);
+  assert.equal(res.error?.code, 'MISSING_TABLE');
+  assert.match(res.error?.message || '', /gym_members/i);
 });
 
 test('softDeleteMember calls soft_delete_gym_member RPC', async () => {
